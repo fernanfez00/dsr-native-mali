@@ -104,6 +104,7 @@ public final class SettingsMenu {
         TouchControls.sRecenter = !"0".equals(v.get("touch_camera_recenter"));
         TouchControls.sSwipe = !"stick".equals(v.get("touch_camera_mode"));  // swipe by default
         TouchControls.sGpuDraw = "gpu".equals(v.get("touch_draw"));
+        TouchControls.sHaptic = "1".equals(v.get("touch_haptic"));
         TouchControls.setLayout(v.get("touch_layout"));
         TouchControls.prepareSkinsDir(settingsPath);
         TouchControls.setSkin(activity, v.get("touch_skin"), settingsPath);
@@ -900,6 +901,7 @@ public final class SettingsMenu {
                 TouchControls.SKIN_DEFAULT);
         choice("touch_opacity", Strings.t("opacity_t"), null, new String[] {"0.3", "0.5", "0.7", "1.0"},
                 new String[] {"30%", "50%", "70%", "100%"}, "0.7");
+        toggle("touch_haptic", Strings.t("haptic_t"), Strings.t("haptic_n"), "1", "0", "0");
         choice("touch_camera_mode", Strings.t("cammode_t"), Strings.t("cammode_n"), new String[] {"stick", "swipe"},
                 new String[] {Strings.t("cammode_stick"), Strings.t("cammode_swipe")}, "swipe");
         choice("touch_camera_speed", Strings.t("camspeed_t"), null, new String[] {"0.5", "0.75", "1.0", "1.5", "2.0"},
@@ -1564,6 +1566,10 @@ public final class SettingsMenu {
             now = true;
         } else if (key.equals("touch_skin")) {
             TouchControls.setSkin(mA, value, sSettingsPath);
+            now = true;
+        } else if (key.equals("touch_haptic")) {
+            TouchControls.sHaptic = "1".equals(value);
+            if (TouchControls.sHaptic) TouchControls.haptic(mA);  // felt right away
             now = true;
         } else if (key.equals("touch_camera_recenter")) {
             TouchControls.sRecenter = !"0".equals(value);

@@ -722,6 +722,23 @@ final class Strings {
                 "켜기: 엄지를 멈춰도 카메라 스틱이 그 자리에 있어 카메라가 계속 회전합니다. 끄기: 멈춘 엄지 아래에서 중앙으로 돌아가 카메라가 부드럽게 멈춥니다.",
                 "开：拇指停住时视角摇杆保持原位，视角持续转动。关：拇指停住时摇杆回到中心，视角平滑停止。",
                 "開：拇指停住時視角搖桿保持原位，視角持續轉動。關：拇指停住時搖桿回到中心，視角平順停止。");
+        put("haptic_t", "Vibrate on touch", "Vibration au toucher", "Vibration bei Berührung", "Vibrazione al tocco",
+                "Vibración al tocar", "Vibração ao tocar", "Вибрация при нажатии", "タッチ時に振動", "터치 시 진동", "触摸时振动",
+                "觸控時震動");
+        put("haptic_n", "A short vibration each time a button is pressed.",
+                "Courte vibration à chaque appui sur un bouton.", "Kurze Vibration bei jedem Tastendruck.",
+                "Breve vibrazione a ogni pressione di un pulsante.", "Vibración corta cada vez que se pulsa un botón.",
+                "Vibração curta sempre que um botão é pressionado.", "Короткая вибрация при каждом нажатии кнопки.",
+                "ボタンを押すたびに短く振動します。", "버튼을 누를 때마다 짧게 진동합니다.", "每次按下按键时短暂振动。",
+                "每次按下按鍵時短暫震動。");
+        put("dup", "Duplicate", "Dupliquer", "Duplizieren", "Duplica", "Duplicar", "Duplicar", "Дублировать", "複製",
+                "복제", "复制", "複製");
+        put("dup_del", "Delete copy", "Supprimer la copie", "Kopie löschen", "Elimina copia", "Eliminar copia",
+                "Excluir cópia", "Удалить копию", "コピーを削除", "복사본 삭제", "删除副本", "刪除副本");
+        put("face_split", "Split A B X Y", "Séparer A B X Y", "A B X Y trennen", "Separa A B X Y", "Separar A B X Y",
+                "Separar A B X Y", "Разделить A B X Y", "A B X Y を分離", "A B X Y 분리", "分开 A B X Y", "分開 A B X Y");
+        put("face_join", "Join A B X Y", "Unir A B X Y", "A B X Y verbinden", "Unisci A B X Y", "Unir A B X Y",
+                "Unir A B X Y", "Объединить A B X Y", "A B X Y を結合", "A B X Y 결합", "合并 A B X Y", "合併 A B X Y");
         put("sec_layout", "Layout", "Disposition", "Anordnung", "Disposizione", "Disposición", "Layout",
                 "Расположение", "配置", "배치", "布局", "配置");
         put("layout_n", "Move the buttons and sticks where you like them. The layout is saved.",

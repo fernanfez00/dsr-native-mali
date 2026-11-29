@@ -22,6 +22,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -37,6 +38,10 @@ import java.util.Map;
  * stick, each shoulder button, ...) keeps an offset from its default spot in layout units (a tenth of the screen's
  * short side) and a size factor, saved in settings.txt as `touch_layout = group:dx,dy[,size];...` (size 1 = default,
  * left out; layouts from before sizes existed read as size 1).
+ * The editor can also duplicate a button (a copy is its own group `<button>+<n>`, placed from the screen's centre,
+ * with the same size and the same input as the original) and split the face buttons (the entry `split` makes
+ * A, B, X and Y groups of their own, `a` `b` `x` `y`, moved and sized on top of the cluster's `face` spot).
+ * settings.txt touch_haptic = 1: a short vibration each time a button is pressed.
  */
 public final class TouchControls extends View implements InputManager.InputDeviceListener {
     // nn::hid button bits (src/hle/input.h).
@@ -72,7 +77,44 @@ public final class TouchControls extends View implements InputManager.InputDevic
     /** Offsets of the groups from their default spots, in layout units (settings.txt touch_layout). */
     private static volatile Map<String, float[]> sLayout = new HashMap<>();
     /** Groups that can be moved, in settings.txt. */
-    static final String[] GROUPS = {"face", "dpad", "stick", "zl", "l", "zr", "r", "minus", "plus", "l3", "lock"};
+    static final String[] GROUPS = {"face", "a", "b", "x", "y", "dpad", "stick", "zl", "l", "zr", "r", "minus", "plus",
+            "l3", "lock"};
+    /** Layout entry that, when present, makes A, B, X and Y separate groups (see the class comment). */
+    static final String SPLIT = "split";
+    /** Buttons that can be duplicated: their key in a group name (`a+1`) and their input bit. */
+    private static final String[] DUP_KEYS = {"a", "b", "x", "y", "l", "r", "zl", "zr", "minus", "plus", "l3", "lock",
+            "up", "down", "left", "right"};
+    private static final int[] DUP_BITS = {A, B, X, Y, L, R, ZL, ZR, MINUS, PLUS, L3, R3, UP, DOWN, LEFT, RIGHT};
+    private static final java.util.regex.Pattern DUP_GROUP = java.util.regex.Pattern
+            .compile("^(a|b|x|y|l|r|zl|zr|minus|plus|l3|lock|up|down|left|right)\\+[0-9]{1,2}$");
+    static final int MAX_DUPS = 16;
+
+    static boolean isDupGroup(String g) {
+        return g != null && DUP_GROUP.matcher(g).matches();
+    }
+
+    private static String bitKey(int bit) {
+        for (int i = 0; i < DUP_BITS.length; i++)
+            if (DUP_BITS[i] == bit) return DUP_KEYS[i];
+        return "";
+    }
+
+    private static int dupBit(String group) {
+        String k = group.substring(0, group.indexOf('+'));
+        for (int i = 0; i < DUP_KEYS.length; i++)
+            if (DUP_KEYS[i].equals(k)) return DUP_BITS[i];
+        return 0;
+    }
+
+    /** A button's size at size factor 1, in layout units: {width, height}. */
+    private static float[] baseUnits(int bit) {
+        switch (bit) {
+            case A: case B: case X: case Y: case R3: return new float[] {1.3f, 1.3f};
+            case L: case R: case ZL: case ZR: return new float[] {2.4f, 1.1f};
+            case MINUS: case PLUS: case L3: return new float[] {1.0f, 1.0f};
+            default: return new float[] {0.9f, 0.9f};  // the D-pad's four
+        }
+    }
 
     /** Size factors a group can have (layout editor: pinch, or - / +). */
     static final float SIZE_MIN = 0.5f, SIZE_MAX = 2.0f, SIZE_STEP = 0.1f;
@@ -87,6 +129,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
             String g = part.substring(0, c).trim().toLowerCase(Locale.ROOT);
             boolean known = false;
             for (String x : GROUPS) known |= x.equals(g);
+            known |= SPLIT.equals(g) || isDupGroup(g);
             if (!known) continue;
             String[] n = part.substring(c + 1).split(",");
             if (n.length < 2) continue;
@@ -115,6 +158,21 @@ public final class TouchControls extends View implements InputManager.InputDevic
             b.append(String.format(Locale.ROOT, "%s:%.2f,%.2f", g, o[0], o[1]));
             if (sized) b.append(String.format(Locale.ROOT, ",%.2f", size));
         }
+        if (m.containsKey(SPLIT)) {
+            if (b.length() > 0) b.append(';');
+            b.append(SPLIT).append(":0.00,0.00");
+        }
+        List<String> dups = new ArrayList<>();  // copies are always written, even at their default spot and size
+        for (String g : m.keySet())
+            if (isDupGroup(g)) dups.add(g);
+        Collections.sort(dups);
+        for (String g : dups) {
+            float[] o = m.get(g);
+            float size = o.length > 2 ? o[2] : 1f;
+            if (b.length() > 0) b.append(';');
+            b.append(String.format(Locale.ROOT, "%s:%.2f,%.2f", g, o[0], o[1]));
+            if (Math.abs(size - 1f) >= 0.005f) b.append(String.format(Locale.ROOT, ",%.2f", size));
+        }
         return b.toString();
     }
 
@@ -127,6 +185,32 @@ public final class TouchControls extends View implements InputManager.InputDevic
 
     /** True while the player moves the controls. */
     static volatile boolean sEditing;
+
+    /** settings.txt touch_haptic: a short vibration each time a button is pressed. */
+    static volatile boolean sHaptic = false;
+    private static final long HAPTIC_MS = 18;
+    private static android.os.Vibrator sVibrator;
+
+    /** One short vibration (also used by the settings menu so the player feels it when turning it on). */
+    static void haptic(Context context) {
+        try {
+            android.os.Vibrator v = sVibrator;
+            if (v == null) {
+                final Context app = context.getApplicationContext();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    android.os.VibratorManager vm =
+                            (android.os.VibratorManager) app.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                    v = vm == null ? null : vm.getDefaultVibrator();
+                } else {
+                    v = (android.os.Vibrator) app.getSystemService(Context.VIBRATOR_SERVICE);
+                }
+                sVibrator = v;
+            }
+            if (v == null || !v.hasVibrator()) return;
+            v.vibrate(android.os.VibrationEffect.createOneShot(HAPTIC_MS, android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+        } catch (Throwable ignored) {
+        }
+    }
 
     // ---- skins (settings.txt touch_skin) ---------------------------------------------------------------------------
     // A skin is a set of PNG images drawn in place of the plain shapes: built in (assets/skins/<id>/) or the
@@ -344,14 +428,19 @@ public final class TouchControls extends View implements InputManager.InputDevic
         final String label;
         final int bit;
         final boolean round;
-        final String group;  // moved together in the layout editor
+        String group;  // moved together in the layout editor (A B X Y: "face", or their own when split)
+        final boolean dup;  // a copy made in the layout editor
         float cx, cy, w, h;  // centre and size (px)
         int pressCount;
         Button(String label, int bit, boolean round, String group) {
+            this(label, bit, round, group, false);
+        }
+        Button(String label, int bit, boolean round, String group, boolean dup) {
             this.label = label;
             this.bit = bit;
             this.round = round;
             this.group = group;
+            this.dup = dup;
         }
         boolean hit(float x, float y, float slop) {
             if (round) {
@@ -740,13 +829,16 @@ public final class TouchControls extends View implements InputManager.InputDevic
         mU = u;
         mW = w;
         mH = h;
-        // Face buttons, Switch layout (X top, A right, B bottom, Y left).
+        syncDups();
+        // Face buttons, Switch layout (X top, A right, B bottom, Y left). Split: each one is a group of its own,
+        // moved and sized on top of where the cluster puts it.
+        final boolean split = (mEditing ? mEditLayout : sLayout).containsKey(SPLIT);
         float[] f = at("face", w - 3.0f * u, h - 3.0f * u);
         final float fs = sz("face"), fcx = f[0], fcy = f[1], d = 1.45f * u * fs, fb = 1.3f * u * fs;
-        place(A, fcx + d, fcy, fb, fb);
-        place(B, fcx, fcy + d, fb, fb);
-        place(X, fcx, fcy - d, fb, fb);
-        place(Y, fcx - d, fcy, fb, fb);
+        placeFace(A, "a", split, fcx + d, fcy, fb);
+        placeFace(B, "b", split, fcx, fcy + d, fb);
+        placeFace(X, "x", split, fcx, fcy - d, fb);
+        placeFace(Y, "y", split, fcx - d, fcy, fb);
         float[] p = at("lock", w - 5.6f * u, h - 1.2f * u);
         place(R3, p[0], p[1], 1.3f * u * sz("lock"), 1.3f * u * sz("lock"));
         // Shoulders: ZL / ZR in the top corners, L / R below them.
@@ -773,6 +865,16 @@ public final class TouchControls extends View implements InputManager.InputDevic
         place(RIGHT, dcx + ds, dcy, db, db);
         p = at("l3", 4.7f * u, h - 0.9f * u);
         place(L3, p[0], p[1], 1.0f * u * sz("l3"), 1.0f * u * sz("l3"));
+        // Copies of buttons: their spot is counted from the screen's centre.
+        for (Button b : mButtons) {
+            if (!b.dup) continue;
+            float[] cp = at(b.group, w / 2f, h / 2f), bs = baseUnits(b.bit);
+            float cs = sz(b.group);
+            b.cx = cp[0];
+            b.cy = cp[1];
+            b.w = bs[0] * u * cs;
+            b.h = bs[1] * u * cs;
+        }
         // Stick: resting spot, and the area where a finger grabs it.
         mStickRadius = 1.6f * u * sz("stick");
         mRRadius = 1.05f * u;
@@ -790,6 +892,48 @@ public final class TouchControls extends View implements InputManager.InputDevic
         final float sb = 1.0f * u, sy = ty + bh / 2 + 0.35f * u + sb / 2, sx = 2.6f * u;
         mSizeBtn[0].set(w / 2f - sx - sb / 2, sy - sb / 2, w / 2f - sx + sb / 2, sy + sb / 2);
         mSizeBtn[1].set(w / 2f + sx - sb / 2, sy - sb / 2, w / 2f + sx + sb / 2, sy + sb / 2);
+        // Second row (above the help line): duplicate / delete the copy / split or join A B X Y.
+        final float bw2 = 3.3f * u, gap2 = 0.4f * u, y2 = mTool[0].top - 2.0f * u;
+        for (int i = 0; i < 3; i++) {
+            float cx = w / 2f + (i - 1) * (bw2 + gap2);
+            mTool2[i].set(cx - bw2 / 2, y2 - bh / 2, cx + bw2 / 2, y2 + bh / 2);
+        }
+    }
+
+    private void placeFace(int bit, String g, boolean split, float x, float y, float size) {
+        Button b = find(bit);
+        if (!split) {
+            b.group = "face";
+            place(bit, x, y, size, size);
+            return;
+        }
+        b.group = g;
+        float[] p = at(g, x, y);
+        float s = size * sz(g);
+        place(bit, p[0], p[1], s, s);
+    }
+
+    /** Makes the copies of buttons in mButtons match the layout in use (the editor's while editing). */
+    private void syncDups() {
+        final Map<String, float[]> m = mEditing ? mEditLayout : sLayout;
+        List<String> want = new ArrayList<>(), have = new ArrayList<>();
+        for (String g : m.keySet())
+            if (isDupGroup(g)) want.add(g);
+        Collections.sort(want);
+        for (Button b : mButtons)
+            if (b.dup) have.add(b.group);
+        if (want.equals(have)) return;
+        for (int i = 0; i < 16; i++)  // fingers on buttons that are about to change
+            if (mKind[i] == K_BUTTON) {
+                mKind[i] = K_NONE;
+                mOn[i] = null;
+            }
+        for (int i = mButtons.size() - 1; i >= 0; i--)
+            if (mButtons.get(i).dup) mButtons.remove(i);
+        for (String g : want) {
+            Button o = find(dupBit(g));
+            if (o != null) mButtons.add(new Button(o.label, o.bit, o.round, g, true));
+        }
     }
 
     // ---- layout editor --------------------------------------------------------------------------------------
@@ -803,6 +947,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
     private float mDragX, mDragY;
     private final RectF[] mTool = {new RectF(), new RectF(), new RectF()};  // Save, Reset, Cancel
     private final RectF[] mSizeBtn = {new RectF(), new RectF()};  // smaller, bigger (the selected group)
+    private final RectF[] mTool2 = {new RectF(), new RectF(), new RectF()};  // Duplicate, Delete, Split / Join
+    private Button mSelButton;  // the button last touched (what Duplicate copies); null for the stick
     private String mSelGroup;  // the group last touched: what - / + resize
     private int mPinchPointer = -1;  // a second finger while a group is held: pinch to resize it
     private float mPinchDist, mPinchSize;
@@ -841,7 +987,49 @@ public final class TouchControls extends View implements InputManager.InputDevic
         mDragPointer = -1;
         mDragGroup = null;
         mSelGroup = null;
+        mSelButton = null;
         mPinchPointer = -1;
+        relayout();
+    }
+
+    /** Copies the button last touched (a copy of its own, size and input; dropped next to it). */
+    private void duplicateSelected() {
+        final Button src = mSelButton;
+        if (src == null || mU <= 0) return;
+        int count = 0;
+        for (String g : mEditLayout.keySet())
+            if (isDupGroup(g)) count++;
+        if (count >= MAX_DUPS) return;
+        final String key = bitKey(src.bit);
+        String name = null;
+        for (int i = 1; i <= 99 && name == null; i++)
+            if (!mEditLayout.containsKey(key + "+" + i)) name = key + "+" + i;
+        if (name == null) return;
+        final float[] bs = baseUnits(src.bit);
+        final float size = Math.max(SIZE_MIN, Math.min(SIZE_MAX, Math.round(src.w / (bs[0] * mU) * 100f) / 100f));
+        final float dx = (src.cx - mW / 2f) / mU + (src.cx < mW / 2f ? 1.2f : -1.2f);
+        final float dy = (src.cy - mH / 2f) / mU + (src.cy < mH / 2f ? 1.2f : -1.2f);
+        mEditLayout.put(name, new float[] {dx, dy, size});
+        relayout();
+        mSelGroup = name;
+        mSelButton = null;
+        for (Button b : mButtons)
+            if (name.equals(b.group)) mSelButton = b;
+    }
+
+    private void deleteSelected() {
+        if (!isDupGroup(mSelGroup)) return;
+        mEditLayout.remove(mSelGroup);
+        mSelGroup = null;
+        mSelButton = null;
+        relayout();
+    }
+
+    private void toggleSplit() {
+        if (mEditLayout.containsKey(SPLIT)) mEditLayout.remove(SPLIT);
+        else mEditLayout.put(SPLIT, new float[] {0f, 0f, 1f});
+        mSelGroup = null;
+        mSelButton = null;
         relayout();
     }
 
@@ -910,6 +1098,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
                 }
                 if (mTool[1].contains(x, y)) {
                     mEditLayout = new HashMap<>();
+                    mSelGroup = null;
+                    mSelButton = null;
                     relayout();
                     break;
                 }
@@ -917,8 +1107,21 @@ public final class TouchControls extends View implements InputManager.InputDevic
                     endEdit(false);
                     return;
                 }
+                if (mTool2[0].contains(x, y)) {
+                    duplicateSelected();
+                    break;
+                }
+                if (mTool2[1].contains(x, y)) {
+                    deleteSelected();
+                    break;
+                }
+                if (mTool2[2].contains(x, y)) {
+                    toggleSplit();
+                    break;
+                }
                 String g = groupAt(x, y);
                 if (g != null) {
+                    mSelButton = hit(x, y);  // null when it is the stick
                     mDragPointer = e.getPointerId(i);
                     mDragGroup = g;
                     mSelGroup = g;
@@ -994,6 +1197,23 @@ public final class TouchControls extends View implements InputManager.InputDevic
             mText.setColor(i == 0 ? 0xFF151515 : 0xFFFFFFFF);
             c.drawText(labels[i], r.centerX(), r.centerY() - (mText.descent() + mText.ascent()) / 2, mText);
         }
+        // Second row: duplicate the touched button, delete a copy, split / join A B X Y.
+        final boolean split = mEditLayout.containsKey(SPLIT);
+        final String[] labels2 = {Strings.t("dup"), Strings.t("dup_del"), Strings.t(split ? "face_join" : "face_split")};
+        final boolean[] on2 = {mSelButton != null, isDupGroup(mSelGroup), true};
+        for (int i = 0; i < 3; i++) {
+            RectF r = mTool2[i];
+            mFill.setColor(on2[i] ? 0xF0242424 : 0x90242424);
+            c.drawRoundRect(r, 0.25f * u, 0.25f * u, mFill);
+            c.drawRoundRect(r, 0.25f * u, 0.25f * u, mStroke);
+            mText.setColor(on2[i] ? 0xFFFFFFFF : 0x80FFFFFF);
+            float ts = 0.4f * u, avail = r.width() - 0.4f * u;
+            mText.setTextSize(ts);
+            float tw0 = mText.measureText(labels2[i]);
+            if (tw0 > avail) mText.setTextSize(ts * avail / tw0);
+            c.drawText(labels2[i], r.centerX(), r.centerY() - (mText.descent() + mText.ascent()) / 2, mText);
+        }
+        mText.setTextSize(0.4f * u);
         // Size row: - / + for the selected group, its size between them.
         for (int i = 0; i < 2; i++) {
             RectF r = mSizeBtn[i];
@@ -1218,6 +1438,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
             mKind[id] = K_BUTTON;
             mOn[id] = b;
             b.pressCount++;
+            if (b.pressCount == 1 && sHaptic) haptic(mActivity);
         } else if (mStickPointer < 0 && onStick(x, y)) {
             mKind[id] = K_STICK;
             mStickPointer = id;
@@ -1259,6 +1480,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
                     if (mOn[id] != null) mOn[id].pressCount--;
                     mOn[id] = b;
                     if (b != null) b.pressCount++;
+                    if (b != null && b.pressCount == 1 && sHaptic) haptic(mActivity);
                 }
                 break;
             }
