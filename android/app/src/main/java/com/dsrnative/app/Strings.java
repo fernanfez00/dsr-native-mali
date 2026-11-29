@@ -790,6 +790,52 @@ final class Strings {
         put("layout_reset_done", "Layout reset", "Disposition réinitialisée", "Anordnung zurückgesetzt",
                 "Disposizione ripristinata", "Disposición restablecida", "Layout redefinido", "Расположение сброшено",
                 "配置をリセットしました", "배치를 초기화했습니다", "布局已重置", "配置已重設");
+        put("sec_hud", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD");
+        put("hud_n",
+                "Move and resize the game's HUD: life bars, equipped items, souls. The game is held while you edit; it takes effect when you save.",
+                "Déplacez et redimensionnez le HUD du jeu : barres de vie, objets équipés, âmes. Le jeu est en pause pendant la modification ; c'est appliqué à l'enregistrement.",
+                "Verschiebe und skaliere das HUD des Spiels: Lebensbalken, ausgerüstete Gegenstände, Seelen. Das Spiel ist währenddessen angehalten; es gilt nach dem Speichern.",
+                "Sposta e ridimensiona l'HUD del gioco: barre della vita, oggetti equipaggiati, anime. Il gioco resta in pausa durante la modifica; ha effetto dopo il salvataggio.",
+                "Mueve y cambia el tamaño del HUD del juego: barras de vida, objetos equipados, almas. El juego queda en pausa mientras editas; se aplica al guardar.",
+                "Mova e redimensione o HUD do jogo: barras de vida, itens equipados, almas. O jogo fica em pausa durante a edição; vale ao salvar.",
+                "Перемещайте и меняйте размер HUD игры: полосы здоровья, снаряжённые предметы, души. Во время правки игра на паузе; изменения применяются после сохранения.",
+                "ゲームの HUD (体力バー、装備アイテム、ソウル) の位置とサイズを変更できます。編集中はゲームが停止し、保存すると反映されます。",
+                "게임 HUD(체력 바, 장착 아이템, 소울)의 위치와 크기를 바꿉니다. 편집 중에는 게임이 멈추며, 저장하면 적용됩니다.",
+                "移动并调整游戏 HUD（生命条、装备物品、魂）的大小。编辑时游戏会暂停，保存后生效。",
+                "移動並調整遊戲 HUD（生命條、裝備物品、魂）的大小。編輯時遊戲會暫停，儲存後生效。");
+        put("edit_hud", "Edit HUD", "Modifier le HUD", "HUD bearbeiten", "Modifica HUD", "Editar HUD", "Editar HUD",
+                "Изменить HUD", "HUD を編集", "HUD 편집", "编辑 HUD", "編輯 HUD");
+        put("reset_hud", "Reset HUD", "Réinitialiser le HUD", "HUD zurücksetzen", "Ripristina HUD", "Restablecer HUD",
+                "Redefinir HUD", "Сбросить HUD", "HUD をリセット", "HUD 초기화", "重置 HUD", "重設 HUD");
+        put("hud_reset_done", "HUD reset", "HUD réinitialisé", "HUD zurückgesetzt", "HUD ripristinato",
+                "HUD restablecido", "HUD redefinido", "HUD сброшен", "HUD をリセットしました", "HUD를 초기화했습니다",
+                "HUD 已重置", "HUD 已重設");
+        put("hud_help", "Drag a zone to move it \u00b7 pinch or \u2212 / + to resize",
+                "Glissez une zone pour la déplacer \u00b7 pincez ou \u2212 / + pour redimensionner",
+                "Zone ziehen zum Verschieben \u00b7 Zwei Finger oder \u2212 / + für die Größe",
+                "Trascina una zona per spostarla \u00b7 pizzica o \u2212 / + per ridimensionare",
+                "Arrastra una zona para moverla \u00b7 pellizca o \u2212 / + para cambiar el tamaño",
+                "Arraste uma zona para movê-la \u00b7 pinça ou \u2212 / + para redimensionar",
+                "Перетащите зону, чтобы переместить \u00b7 щипок или \u2212 / + для размера",
+                "ゾーンをドラッグで移動 \u00b7 ピンチか \u2212 / + でサイズ変更",
+                "영역을 끌어서 이동 \u00b7 핀치 또는 \u2212 / + 로 크기 조절",
+                "拖动区域以移动 \u00b7 双指缩放或 \u2212 / + 调整大小",
+                "拖曳區域以移動 \u00b7 雙指縮放或 \u2212 / + 調整大小");
+        put("hud_size_pick", "Tap a zone to resize it", "Touchez une zone pour la redimensionner",
+                "Tippe eine Zone an, um ihre Größe zu ändern", "Tocca una zona per ridimensionarla",
+                "Toca una zona para cambiar su tamaño", "Toque uma zona para redimensioná-la",
+                "Коснитесь зоны, чтобы изменить размер", "サイズを変えるゾーンをタップ", "크기를 바꿀 영역을 누르세요",
+                "点击区域以调整大小", "點選區域以調整大小");
+        put("hud_zone_tl", "Top left", "Haut gauche", "Oben links", "In alto a sinistra", "Arriba izquierda",
+                "Superior esquerdo", "Сверху слева", "左上", "왼쪽 위", "左上", "左上");
+        put("hud_zone_tr", "Top right", "Haut droite", "Oben rechts", "In alto a destra", "Arriba derecha",
+                "Superior direito", "Сверху справа", "右上", "오른쪽 위", "右上", "右上");
+        put("hud_zone_bl", "Bottom left", "Bas gauche", "Unten links", "In basso a sinistra", "Abajo izquierda",
+                "Inferior esquerdo", "Снизу слева", "左下", "왼쪽 아래", "左下", "左下");
+        put("hud_zone_br", "Bottom right", "Bas droite", "Unten rechts", "In basso a destra", "Abajo derecha",
+                "Inferior direito", "Снизу справа", "右下", "오른쪽 아래", "右下", "右下");
+        put("hud_zone_bc", "Bottom centre", "Bas centre", "Unten Mitte", "In basso al centro", "Abajo centro",
+                "Inferior centro", "Снизу по центру", "下中央", "아래 가운데", "下中", "下中");
         put("edit_help", "Drag to move \u00b7 pinch or \u2212 / + to resize", "Glissez pour déplacer \u00b7 pincez ou \u2212 / + pour redimensionner",
                 "Ziehen zum Verschieben \u00b7 Zwei Finger oder \u2212 / + für die Größe", "Trascina per spostare \u00b7 pizzica o \u2212 / + per ridimensionare",
                 "Arrastra para mover \u00b7 pellizca o \u2212 / + para cambiar el tamaño", "Arraste para mover \u00b7 pinça ou \u2212 / + para redimensionar",

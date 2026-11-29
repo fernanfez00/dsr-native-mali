@@ -408,6 +408,12 @@ public final class TouchControls extends View implements InputManager.InputDevic
         }
     }
 
+    /** Hides or shows the on-screen controls while the HUD editor (HudEditor) is up over them. UI thread. */
+    static void coverForEditor(boolean cover) {
+        final TouchControls v = sView;
+        if (v != null) v.setVisibility(cover ? View.INVISIBLE : View.VISIBLE);
+    }
+
     /**
      * Lets the player move the controls (shown for it even when they are off or hidden). Save writes the layout to
      * settings.txt; `done` runs on the UI thread when the editor closes (saved or not).

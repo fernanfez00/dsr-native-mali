@@ -59,6 +59,7 @@
 #include "hle/nvn/parallel.h"
 #include "runtime/runtime.h"
 #include "hle/nvn/layout.h"
+#include "hle/nvn/hud_layout.h"
 #include "hle/os/os.h"
 #include "hle/os/write_watch.h"
 #include "hle/nvn/shader/translator.h"
@@ -1627,6 +1628,7 @@ public:
     void Present(const TexRef& tex) override {
         std::lock_guard<std::mutex> lk(m_);
         if (Lost() || !EnsureDevice()) return;
+        hud_menu_seen_ = false;
         FinishUploads();
         ReportDraws();
         ProfCollect();
@@ -6793,8 +6795,10 @@ private:
         // shaders: quads, text, bars) goes into a centred 16:9 box instead: 1280x720 in the middle of wider frames,
         // the full width and 9/16 of it high on narrower ones, so the HUD keeps its shape and layout. Full-screen
         // quads (fades, dimming behind menus) still cover the whole frame.
+        bool hud_boxed_now = false;
         if (hud_box_w_ && int(dyn_extent.height) == dsr::GetRuntime().config.render_height &&
             int(dyn_extent.width) == dsr::GetRuntime().config.render_width && HudBoxed(p, vin)) {
+            hud_boxed_now = true;
             const int fh = int(dyn_extent.height);
             const float sx = float(hud_box_w_) / float(dyn_extent.width), sy = float(hud_box_h_) / float(fh);
             const float x0 = float((int(dyn_extent.width) - hud_box_w_) / 2), y0 = float((fh - hud_box_h_) / 2);
@@ -6826,6 +6830,11 @@ private:
             sc.extent = {uint32_t(std::max(0, ir - il)), uint32_t(std::max(0, ib - it))};
             hud_draws_boxed_++;
         }
+        // The player's HUD layout (settings hud_pos_*, "Edit HUD" in the settings menu): the zone a HUD draw is in
+        // moves and grows by its viewport and scissor, in the frame's own size (the sharp image scaling follows).
+        if (dsr::hud::Active() && int(dyn_extent.height) == dsr::GetRuntime().config.render_height &&
+            int(dyn_extent.width) == dsr::GetRuntime().config.render_width && (!hud_box_w_ || hud_boxed_now))
+            HudLayoutApply(p, vin, dyn_extent, hud_boxed_now, &d.dyn);
         if (sharp_src) {
             const float kx = float(extent.width) / float(sharp_rw_), ky = float(extent.height) / float(sharp_rh_);
             d.dyn.vp.x *= kx;
@@ -8393,6 +8402,14 @@ private:
                  "copy, %llu frames shown without (a later draw needed the frame's depth buffer)",
                  (unsigned long long)sharp_draws_, (unsigned long long)sharp_restarts_, (unsigned long long)sharp_dropped_);
         sharp_draws_ = sharp_restarts_ = sharp_dropped_ = 0;
+        if (dsr::hud::Active()) {
+            LOGI(kTag, "hud layout: last 10 s: %llu draws moved (zones tl %llu, tr %llu, bl %llu, br %llu, bc %llu seen)",
+                 (unsigned long long)hud_layout_draws_, (unsigned long long)hud_zone_draws_[0],
+                 (unsigned long long)hud_zone_draws_[1], (unsigned long long)hud_zone_draws_[2],
+                 (unsigned long long)hud_zone_draws_[3], (unsigned long long)hud_zone_draws_[4]);
+            hud_layout_draws_ = 0;
+            for (uint64_t& n : hud_zone_draws_) n = 0;
+        }
         if (dsr::GetRuntime().config.shadow_quality == 0)
             LOGI(kTag, "shadow_quality 0: %llu shadow map draws left out (last 10 s)", (unsigned long long)shadow_draws_skipped_);
         shadow_draws_skipped_ = 0;
@@ -8846,8 +8863,75 @@ private:
         if (hud_box_logged_.insert(hash * 2 + (full ? 1 : 0)).second)
             LOGI(kTag, "aspect ratio: HUD vertex shader %016llx (%s): %.0f..%.0f x %.0f..%.0f", (unsigned long long)hash,
                  full ? "full screen, not boxed" : "in the 16:9 box", x0, x1, y0, y1);
-        if (full) hud_full_screen_++;
+        if (full) {
+            hud_full_screen_++;
+            hud_menu_seen_ = true;  // see HudGroupOf: the player's HUD layout leaves what is drawn after it alone
+        }
         return !full;
+    }
+    // The zone (dsr::hud) of the game's 2D HUD draw being made, or -1 when it is not one the player can move: not a
+    // HUD draw (not the 1280x720 projection, no blending), a full-screen quad (fade, dimming: it also marks the rest
+    // of the frame as a menu, whose draws stay where the game puts them), or outside every zone.
+    int HudGroupOf(const DrawParams& p, const VertexInput& vin) {
+        float sx, sy;
+        if (!Projection2D(&sx, &sy) || std::fabs(sx - 2.0f / 1280.0f) > 1e-6f || std::fabs(sy + 2.0f / 720.0f) > 1e-6f)
+            return -1;
+        if (!(st_.color.blend_enable & 1)) return -1;
+        float x0, x1, y0, y1;
+        if (!DrawBounds(p, vin, &x0, &x1, &y0, &y1)) return -1;
+        if (x0 <= 2.0f && x1 >= 1278.0f && y0 <= 2.0f && y1 >= 718.0f) {
+            hud_menu_seen_ = true;
+            return -1;
+        }
+        if (hud_menu_seen_) return -1;
+        const int g = dsr::hud::GroupAt((x0 + x1) * 0.5f, (y0 + y1) * 0.5f);
+        if (g >= 0) {
+            hud_zone_draws_[g]++;
+            if (!hud_zone_logged_[g]) {
+                hud_zone_logged_[g] = true;
+                LOGI(kTag, "hud layout: first draw of zone %s: %.0f..%.0f x %.0f..%.0f (vertex shader %016llx)",
+                     dsr::hud::kDefs[g].key, x0, x1, y0, y1, (unsigned long long)st_.program[0]->hash);
+            }
+        }
+        return g;
+    }
+    // Moves and resizes the viewport and scissor of a HUD draw in a zone the player changed. `fe` is the game's
+    // frame size; the 1280x720 layout is the whole frame, or the centred 16:9 box when `boxed` (aspect_ratio).
+    void HudLayoutApply(const DrawParams& p, const VertexInput& vin, VkExtent2D fe, bool boxed, DynState* dyn) {
+        const int g = HudGroupOf(p, vin);
+        if (g < 0) return;
+        const dsr::hud::Xf t = dsr::hud::Get(g);
+        const float fw = float(fe.width), fh = float(fe.height);
+        const float bw = boxed ? float(hud_box_w_) : fw, bh = boxed ? float(hud_box_h_) : fh;
+        const float bx = boxed ? float((int(fe.width) - hud_box_w_) / 2) : 0.0f;
+        const float by = boxed ? float((int(fe.height) - hud_box_h_) / 2) : 0.0f;
+        const float kx = bw / 1280.0f, ky = bh / 720.0f;
+        const float px = bx + dsr::hud::kDefs[g].px * kx, py = by + dsr::hud::kDefs[g].py * ky;
+        const float ox = t.dx * kx, oy = t.dy * ky;
+        const auto mx = [&](float v) { return px + (v - px) * t.size + ox; };
+        const auto my = [&](float v) { return py + (v - py) * t.size + oy; };
+        // The scissor the game set (menu text windows) moves with the draw; with none (or the whole frame) the
+        // draw may go anywhere in the frame.
+        const bool custom = st_.scissor_set && st_.scissor[2] > 0 && st_.scissor[3] > 0 &&
+                            !(st_.scissor[0] <= 0 && st_.scissor[1] <= 0 && st_.scissor[2] >= int(fe.width) &&
+                              st_.scissor[3] >= int(fe.height));
+        VkRect2D& sc = dyn->sc;
+        if (custom) {
+            const float l = std::max(0.0f, mx(float(sc.offset.x))), t0 = std::max(0.0f, my(float(sc.offset.y)));
+            const float r = std::min(fw, mx(float(sc.offset.x) + float(sc.extent.width)));
+            const float b = std::min(fh, my(float(sc.offset.y) + float(sc.extent.height)));
+            const int il = int(std::floor(l)), it = int(std::floor(t0)), ir = int(std::ceil(r)), ib = int(std::ceil(b));
+            sc.offset = {il, it};
+            sc.extent = {uint32_t(std::max(0, ir - il)), uint32_t(std::max(0, ib - it))};
+        } else {
+            sc.offset = {0, 0};
+            sc.extent = fe;
+        }
+        dyn->vp.x = mx(dyn->vp.x);
+        dyn->vp.y = my(dyn->vp.y);
+        dyn->vp.width *= t.size;
+        dyn->vp.height *= t.size;  // may be negative (the game's Y flip): the same transform keeps it right
+        hud_layout_draws_++;
     }
     bool bc_patched_ = false, bc_forced_ = false;
     bool is_mali_ = false;       // a Mali GPU (vendor 0x13B5 or "Mali" in its name)
@@ -9864,6 +9948,11 @@ private:
     std::unordered_set<uint64_t> hud_box_logged_;
     uint64_t hud_full_screen_ = 0;
     uint64_t hud_draws_boxed_ = 0;
+    // The player's HUD layout (hud_layout.h): a full-screen quad this frame marks the rest of it as a menu.
+    bool hud_menu_seen_ = false;
+    uint64_t hud_layout_draws_ = 0;
+    uint64_t hud_zone_draws_[dsr::hud::kGroups] = {};
+    bool hud_zone_logged_[dsr::hud::kGroups] = {};
     int viewports_logged_ = 0;
     int image_binds_logged_ = 0;
     std::set<uint64_t> mismatch_logged_;

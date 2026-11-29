@@ -945,6 +945,38 @@ public final class SettingsMenu {
         lp2.topMargin = dp(8);
         mBody.addView(reset, lp2);
 
+        section(Strings.t("sec_hud"));
+        note(Strings.t("hud_n"));
+        TextView hudEdit = chip(Strings.t("edit_hud"), false);
+        hudEdit.setGravity(Gravity.CENTER);
+        hudEdit.setOnClickListener(v -> editHud());
+        LinearLayout.LayoutParams lpHud1 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpHud1.topMargin = dp(8);
+        mBody.addView(hudEdit, lpHud1);
+        TextView hudReset = chip(Strings.t("reset_hud"), false);
+        hudReset.setGravity(Gravity.CENTER);
+        hudReset.setOnClickListener(v -> {
+            boolean ok = true;
+            for (String zone : HUD_ZONES) {
+                ok &= writeSetting("hud_pos_" + zone, "");
+                try {
+                    nativeApply("hud_pos_" + zone, "");
+                } catch (UnsatisfiedLinkError e) {
+                    android.util.Log.w("DSRNative", "settings menu: native code not ready", e);
+                }
+            }
+            if (!ok) {
+                cantSave();
+                return;
+            }
+            toast(Strings.t("hud_reset_done"));
+        });
+        LinearLayout.LayoutParams lpHud2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpHud2.topMargin = dp(8);
+        mBody.addView(hudReset, lpHud2);
+
         section(Strings.t("sec_presets"));
         note(Strings.t("presets_n"));
         TextView savePreset = chip(Strings.t("preset_save"), false);
@@ -1043,6 +1075,26 @@ public final class SettingsMenu {
                 .setNegativeButton(Strings.t("cancel"), null)
                 .create();
         GameActivity.showImmersive(d);
+    }
+
+    /** The zones of the game's HUD the player can move (settings.txt hud_pos_<zone>; see HudEditor). */
+    private static final String[] HUD_ZONES = {"tl", "tr", "bl", "br", "bc"};
+
+    /** Closes the menu (the game stays held), lets the player move the game's HUD, then opens the menu again. */
+    private void editHud() {
+        mEditingLayout = true;
+        TouchControls.sEditing = true;  // no menu from - and + meanwhile
+        final Activity a = mA;
+        mDialog.dismiss();
+        HudEditor.edit(a, () -> {
+            try {
+                new SettingsMenu(a).open(TAB_TOUCH);
+            } catch (Exception e) {
+                android.util.Log.w("DSRNative", "settings menu: could not open again", e);
+                sOpen = null;
+                nativeMenuOpen(false);
+            }
+        });
     }
 
     /** Closes the menu (the game stays held), lets the player move the controls, then opens the menu again. */

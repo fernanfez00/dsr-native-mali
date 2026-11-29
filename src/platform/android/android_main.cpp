@@ -43,6 +43,7 @@
 #include "common/profiler.h"
 #include "hle/input.h"
 #include "hle/nvn/backend.h"
+#include "hle/nvn/hud_layout.h"
 #include "hle/video.h"
 #include "runtime/runtime.h"
 #include "runtime/cheats.h"
@@ -582,6 +583,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "hole_test")) cfg->hole_test = v;
             else if (!strcmp(key, "test_gpu_lost")) cfg->test_gpu_lost = v;
             else if (!strcmp(key, "hud_box")) cfg->hud_box = v != 0;
+            else if (!strncmp(key, "hud_pos_", 8)) dsr::hud::SetFromSetting(key, value);  // the HUD layout (Edit HUD)
             else if (!strcmp(key, "compositor_scaling")) cfg->compositor_scaling = v != 0;
             else if (!strcmp(key, "max_anisotropy")) cfg->max_anisotropy = v;
             else if (!strcmp(key, "geo_cache_mb")) cfg->geo_cache_mb = std::clamp(v, 32, 512);
@@ -1234,6 +1236,8 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
     } else if (key == "touch_camera_speed") {
         g_touch.camera_speed = std::clamp(float(atof(value.c_str())), 0.1f, 10.0f);
         now = true;
+    } else if (key.compare(0, 8, "hud_pos_") == 0) {  // the HUD layout editor: moved and resized zones, at once
+        now = dsr::hud::SetFromSetting(key.c_str(), value.c_str());
     } else if (key == "exposure") {
         const float e = float(atof(value.c_str()));
         if (e >= 0.25f && e <= 4.0f) {
