@@ -1629,6 +1629,8 @@ public:
         std::lock_guard<std::mutex> lk(m_);
         if (Lost() || !EnsureDevice()) return;
         hud_menu_seen_ = false;
+        hud_prev_group_ = -1;
+        hud_prev_vs_ = 0;
         FinishUploads();
         ReportDraws();
         ProfCollect();
@@ -6219,6 +6221,11 @@ private:
                 }
             }
         }
+        // The player's HUD layout: a 2D draw whose triangles belong to different zones is drawn in pieces (HudSplit).
+        if (dsr::hud::Active() && !hud_splitting_ && !colors.empty() && colors[0] &&
+            int(colors[0]->height) == dsr::GetRuntime().config.render_height &&
+            int(colors[0]->width) == dsr::GetRuntime().config.render_width && HudSplit(p, vin))
+            return;
         // ---- skip_hidden (experimental; from PR #47): world draws that covered no pixel lately are left out ----------
         uint64_t occ_key = 0;
         bool occ_query = false;
@@ -8407,6 +8414,12 @@ private:
                  (unsigned long long)hud_layout_draws_, (unsigned long long)hud_zone_draws_[0],
                  (unsigned long long)hud_zone_draws_[1], (unsigned long long)hud_zone_draws_[2],
                  (unsigned long long)hud_zone_draws_[3], (unsigned long long)hud_zone_draws_[4]);
+            LOGI(kTag, "hud layout: last 10 s: left where the game puts them: %llu unreadable, %llu in no zone, %llu after a "
+                 "full-screen draw; joined a zone by its box %llu, by the draw before it %llu; %llu draws split by zone",
+                 (unsigned long long)hud_left_[0], (unsigned long long)hud_left_[1], (unsigned long long)hud_left_[2],
+                 (unsigned long long)hud_edge_joined_, (unsigned long long)hud_blind_joined_, (unsigned long long)hud_splits_);
+            hud_left_[0] = hud_left_[1] = hud_left_[2] = 0;
+            hud_edge_joined_ = hud_blind_joined_ = hud_splits_ = 0;
             hud_layout_draws_ = 0;
             for (uint64_t& n : hud_zone_draws_) n = 0;
         }
@@ -8797,48 +8810,156 @@ private:
         *sy = m[5];
         return true;
     }
-    // The 2D extent of a draw's vertices (position attribute at location 0), read from guest memory; false if it
-    // cannot be read.
-    bool DrawBounds(const DrawParams& p, const VertexInput& vin, float* x0, float* x1, float* y0, float* y1) {
+    // Reads the 2D position (attribute location 0) of a draw's vertices from guest memory, one by one.
+    struct PosReader {
+        const uint8_t* idx = nullptr;
+        int isz = 0, fmt = 0, need = 8;
+        uint32_t stride = 0, offset = 0;
+        uint64_t vb_addr = 0, vb_size = 0;
+        int64_t first = 0, base = 0;
+    };
+    static float HalfToFloat(uint16_t h) {
+        const uint32_t sign = uint32_t(h >> 15) << 31;
+        uint32_t e = (h >> 10) & 31, m = h & 1023, bits;
+        if (e == 0) {
+            if (!m) {
+                bits = sign;
+            } else {  // subnormal
+                e = 127 - 14;
+                while (!(m & 1024)) {
+                    m <<= 1;
+                    e--;
+                }
+                m &= 1023;
+                bits = sign | (e << 23) | (m << 13);
+            }
+        } else if (e == 31) {
+            bits = sign | 0x7F800000u | (m << 13);
+        } else {
+            bits = sign | ((e + 112) << 23) | (m << 13);
+        }
+        float f;
+        memcpy(&f, &bits, 4);
+        return f;
+    }
+    // Position formats the HUD's vertices come in: 1/8-pixel 16-bit integers (21 signed, 20 unsigned, 44 / 45 with
+    // 4 components), 16-bit floats (17, 41) and 32-bit floats (22, 34, 46).
+    static bool PosFormatOk(int fmt) {
+        return fmt == 21 || fmt == 20 || fmt == 44 || fmt == 45 || fmt == 17 || fmt == 41 || fmt == 22 || fmt == 34 ||
+               fmt == 46;
+    }
+    bool PosInit(const DrawParams& p, const VertexInput& vin, PosReader* r, const char** why) {
+        const char* dummy;
+        if (!why) why = &dummy;
         const VkVertexInputAttributeDescription* pos = nullptr;
         for (const VkVertexInputAttributeDescription& a : vin.attributes)
             if (a.location == 0) pos = &a;
-        if (!pos || p.count <= 0 || p.count > 4096 || p.instances != 1) return false;
+        if (!pos) {
+            *why = "no position attribute";
+            return false;
+        }
+        if (p.count <= 0 || p.count > 65536) {
+            *why = "too many vertices";
+            return false;
+        }
+        if (p.instances != 1) {
+            *why = "instanced draw";
+            return false;
+        }
         uint32_t stride = 0;
         for (const VkVertexInputBindingDescription& b : vin.bindings)
             if (b.binding == pos->binding) stride = b.stride;
         const int fmt = st_.attribs[0].format;
-        if (fmt != 21 && fmt != 22 && fmt != 34 && fmt != 46) return false;
+        if (!PosFormatOk(fmt)) {
+            *why = "position format";
+            return false;
+        }
         const BufferRange& vb = st_.vertex_buffers[pos->binding];
         const int isz = p.index_type == 0 ? 1 : p.index_type == 1 ? 2 : p.index_type == 2 ? 4 : 0;
-        if (isz && (!p.index_address || !GuestRangeValid(p.index_address, size_t(p.count) * isz))) return false;
-        *x0 = *y0 = 1e30f;
-        *x1 = *y1 = -1e30f;
-        for (int k = 0; k < p.count; k++) {
-            int64_t v;
-            if (isz) {
-                const uint8_t* ip = reinterpret_cast<const uint8_t*>(p.index_address);
-                v = isz == 1 ? ip[k] : isz == 2 ? reinterpret_cast<const uint16_t*>(ip)[k]
-                                                : int64_t(reinterpret_cast<const uint32_t*>(ip)[k]);
-                v += p.base_vertex;
-            } else {
-                v = int64_t(p.first) + k;
-            }
-            if (v < 0) return false;
-            const uint64_t at = uint64_t(v) * stride + pos->offset;
-            if (!vb.address || at + 8 > vb.size || !GuestRangeValid(vb.address + at, 8)) return false;
-            const uint8_t* src = reinterpret_cast<const uint8_t*>(vb.address + at);
-            float x, y;
-            if (fmt == 21) {
+        if (isz && (!p.index_address || !GuestRangeValid(p.index_address, size_t(p.count) * isz))) {
+            *why = "index data";
+            return false;
+        }
+        r->idx = isz ? reinterpret_cast<const uint8_t*>(p.index_address) : nullptr;
+        r->isz = isz;
+        r->fmt = fmt;
+        r->need = (fmt == 21 || fmt == 20 || fmt == 17) ? 4 : 8;
+        r->stride = stride;
+        r->offset = pos->offset;
+        r->vb_addr = vb.address;
+        r->vb_size = vb.size;
+        r->first = p.first;
+        r->base = p.base_vertex;
+        return true;
+    }
+    bool PosAt(const PosReader& r, int k, float* x, float* y) {
+        int64_t v;
+        if (r.isz) {
+            v = r.isz == 1 ? r.idx[k] : r.isz == 2 ? reinterpret_cast<const uint16_t*>(r.idx)[k]
+                                                   : int64_t(reinterpret_cast<const uint32_t*>(r.idx)[k]);
+            v += r.base;
+        } else {
+            v = r.first + k;
+        }
+        if (v < 0) return false;
+        const uint64_t at = uint64_t(v) * r.stride + r.offset;
+        if (!r.vb_addr || at + uint64_t(r.need) > r.vb_size || !GuestRangeValid(r.vb_addr + at, size_t(r.need)))
+            return false;
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(r.vb_addr + at);
+        switch (r.fmt) {
+            case 21:
+            case 45: {
                 int16_t xy[2];  // 1/8-pixel units (0..10240 x 0..5760 for the whole screen)
                 memcpy(xy, src, 4);
-                x = xy[0] / 8.0f;
-                y = xy[1] / 8.0f;
-            } else {
+                *x = xy[0] / 8.0f;
+                *y = xy[1] / 8.0f;
+                break;
+            }
+            case 20:
+            case 44: {
+                uint16_t xy[2];
+                memcpy(xy, src, 4);
+                *x = xy[0] / 8.0f;
+                *y = xy[1] / 8.0f;
+                break;
+            }
+            case 17:
+            case 41: {
+                uint16_t xy[2];
+                memcpy(xy, src, 4);
+                *x = HalfToFloat(xy[0]);
+                *y = HalfToFloat(xy[1]);
+                break;
+            }
+            default: {
                 float xy[2];
                 memcpy(xy, src, 8);
-                x = xy[0];
-                y = xy[1];
+                *x = xy[0];
+                *y = xy[1];
+                break;
+            }
+        }
+        return std::isfinite(*x) && std::isfinite(*y);
+    }
+    // The 2D extent of a draw's vertices (position attribute at location 0), read from guest memory; false if it
+    // cannot be read (`why` then says what stopped it). `from` / `n`: only that range of the draw's vertices or
+    // indices (n < 0: all of them).
+    bool DrawBounds(const DrawParams& p, const VertexInput& vin, float* x0, float* x1, float* y0, float* y1,
+                    const char** why = nullptr, int from = 0, int n = -1) {
+        PosReader r;
+        if (!PosInit(p, vin, &r, why)) return false;
+        if (n < 0) n = p.count - from;
+        if (from < 0 || n <= 0 || from + n > p.count) {
+            if (why) *why = "vertex range";
+            return false;
+        }
+        *x0 = *y0 = 1e30f;
+        *x1 = *y1 = -1e30f;
+        for (int k = from; k < from + n; k++) {
+            float x, y;
+            if (!PosAt(r, k, &x, &y)) {
+                if (why) *why = "vertex data";
+                return false;
             }
             *x0 = std::min(*x0, x);
             *x1 = std::max(*x1, x);
@@ -8872,28 +8993,133 @@ private:
     // The zone (dsr::hud) of the game's 2D HUD draw being made, or -1 when it is not one the player can move: not a
     // HUD draw (not the 1280x720 projection, no blending), a full-screen quad (fade, dimming: it also marks the rest
     // of the frame as a menu, whose draws stay where the game puts them), or outside every zone.
+    // The zone comes from the draw's whole box, not only its centre (dsr::hud::ZoneMap): a text line or a glyph just
+    // outside a zone's rectangle goes with the zone it sits against, so no letters are left behind when the player
+    // moves a zone. A draw whose vertices cannot be read (an unusual vertex format, an instanced draw) joins the zone
+    // of the draw just before it when that one used the same vertex shader. Everything that stays where the game puts
+    // it is counted and the first of each kind logged (hud layout: ... left in place).
     int HudGroupOf(const DrawParams& p, const VertexInput& vin) {
         float sx, sy;
         if (!Projection2D(&sx, &sy) || std::fabs(sx - 2.0f / 1280.0f) > 1e-6f || std::fabs(sy + 2.0f / 720.0f) > 1e-6f)
             return -1;
         if (!(st_.color.blend_enable & 1)) return -1;
+        const uint64_t vs_hash = st_.program[0] ? st_.program[0]->hash : 0;
         float x0, x1, y0, y1;
-        if (!DrawBounds(p, vin, &x0, &x1, &y0, &y1)) return -1;
+        const char* why = nullptr;
+        if (!DrawBounds(p, vin, &x0, &x1, &y0, &y1, &why)) {
+            if (!hud_menu_seen_ && hud_prev_group_ >= 0 && hud_prev_vs_ == vs_hash) {
+                hud_zone_draws_[hud_prev_group_]++;
+                hud_blind_joined_++;
+                return hud_prev_group_;
+            }
+            HudLeftInPlace(0, why ? why : "unreadable", vs_hash, p.count, 0.0f, 0.0f, 0.0f, 0.0f);
+            return -1;
+        }
         if (x0 <= 2.0f && x1 >= 1278.0f && y0 <= 2.0f && y1 >= 718.0f) {
             hud_menu_seen_ = true;
             return -1;
         }
-        if (hud_menu_seen_) return -1;
-        const int g = dsr::hud::GroupAt((x0 + x1) * 0.5f, (y0 + y1) * 0.5f);
+        if (hud_menu_seen_) {
+            HudLeftInPlace(2, "after a full-screen draw", vs_hash, p.count, x0, x1, y0, y1);
+            return -1;
+        }
+        int how = -1;
+        const int g = hud_zones_.Classify(x0, x1, y0, y1, &how);
+        if (how == 0) hud_zones_.Learn(g, x0, x1, y0, y1);
+        hud_prev_group_ = g;
+        hud_prev_vs_ = vs_hash;
         if (g >= 0) {
             hud_zone_draws_[g]++;
+            if (how > 0) hud_edge_joined_++;
             if (!hud_zone_logged_[g]) {
                 hud_zone_logged_[g] = true;
                 LOGI(kTag, "hud layout: first draw of zone %s: %.0f..%.0f x %.0f..%.0f (vertex shader %016llx)",
-                     dsr::hud::kDefs[g].key, x0, x1, y0, y1, (unsigned long long)st_.program[0]->hash);
+                     dsr::hud::kDefs[g].key, x0, x1, y0, y1, (unsigned long long)vs_hash);
             }
+        } else {
+            HudLeftInPlace(1, "in no zone", vs_hash, p.count, x0, x1, y0, y1);
         }
         return g;
+    }
+    // Counts a 2D HUD draw that stays where the game puts it (kind 0: its vertices cannot be read, 1: in no zone, 2:
+    // drawn after a full-screen draw) and logs the first few different ones: what they are decides whether
+    // letters are being left behind.
+    void HudLeftInPlace(int kind, const char* why, uint64_t vs_hash, int count, float x0, float x1, float y0, float y1) {
+        hud_left_[kind]++;
+        const uint64_t key = (vs_hash * 0x9E3779B97F4A7C15ull) ^ (uint64_t(kind) << 60) ^
+                             (uint64_t(int64_t(std::floor(x0 / 80.0f)) & 0xFF) << 8) ^
+                             (uint64_t(int64_t(std::floor(y0 / 80.0f)) & 0xFF) << 16) ^ uint64_t(count & 0xFF);
+        if (hud_left_logged_.size() < 40 && hud_left_logged_.insert(key).second)
+            LOGI(kTag, "hud layout: draw left where the game puts it (%s): %.0f..%.0f x %.0f..%.0f, %d vertices (vertex shader %016llx)",
+                 why, x0, x1, y0, y1, count, (unsigned long long)vs_hash);
+    }
+    // A 2D HUD draw whose triangles belong to different zones (one batch holding the text of several corners, a
+    // line running across a zone's edge) is drawn in pieces, each piece in its own zone, so every glyph goes with
+    // its own part of the HUD. Quads (6 indices) stay whole. Returns true when it drew the pieces; false leaves the
+    // draw to the normal path (one zone for the whole draw).
+    bool HudSplit(const DrawParams& p, const VertexInput& vin) {
+        if (hud_splitting_ || hud_menu_seen_ || p.mode != 4 || p.instances != 1 || p.count < 6 || p.count % 3 != 0) return false;
+        float sx, sy;
+        if (!Projection2D(&sx, &sy) || std::fabs(sx - 2.0f / 1280.0f) > 1e-6f || std::fabs(sy + 2.0f / 720.0f) > 1e-6f)
+            return false;
+        if (!(st_.color.blend_enable & 1)) return false;
+        PosReader r;
+        if (!PosInit(p, vin, &r, nullptr)) return false;
+        const int unit = p.count % 6 == 0 ? 6 : 3;
+        const int units = p.count / unit;
+        std::vector<int>& gs = hud_split_groups_;
+        gs.assign(size_t(units), -1);
+        float ax0 = 1e30f, ax1 = -1e30f, ay0 = 1e30f, ay1 = -1e30f;
+        int first_zone = -1;
+        bool many = false, blind = false;
+        for (int u = 0; u < units; u++) {
+            float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+            for (int k = u * unit; k < (u + 1) * unit; k++) {
+                float x, y;
+                if (!PosAt(r, k, &x, &y)) return false;
+                x0 = std::min(x0, x);
+                x1 = std::max(x1, x);
+                y0 = std::min(y0, y);
+                y1 = std::max(y1, y);
+            }
+            ax0 = std::min(ax0, x0);
+            ax1 = std::max(ax1, x1);
+            ay0 = std::min(ay0, y0);
+            ay1 = std::max(ay1, y1);
+            const int g = hud_zones_.Classify(x0, x1, y0, y1);
+            gs[size_t(u)] = g;
+            if (g >= 0) {
+                if (first_zone < 0) first_zone = g;
+                else if (g != first_zone) many = true;
+            } else {
+                blind = true;
+            }
+        }
+        if (ax0 <= 2.0f && ax1 >= 1278.0f && ay0 <= 2.0f && ay1 >= 718.0f) return false;  // a full-screen quad
+        const bool large = ax1 - ax0 >= dsr::hud::ZoneMap::kNearMaxW || ay1 - ay0 >= dsr::hud::ZoneMap::kNearMaxH;
+        if (!(many || (first_zone >= 0 && blind && large))) return false;
+        // Runs of units with the same zone.
+        struct Run {
+            int from, n;
+        };
+        std::vector<Run> runs;
+        for (int u = 0; u < units; u++) {
+            if (!runs.empty() && gs[size_t(u)] == gs[size_t(u - 1)]) runs.back().n++;
+            else runs.push_back({u, 1});
+        }
+        if (runs.size() <= 1 || runs.size() > 64) return false;
+        hud_splits_++;
+        const int isz = p.index_type == 0 ? 1 : p.index_type == 1 ? 2 : p.index_type == 2 ? 4 : 0;
+        hud_splitting_ = true;
+        for (const Run& run : runs) {
+            DrawParams sp = p;
+            if (isz) sp.index_address = p.index_address + uint64_t(run.from) * unit * isz;
+            else sp.first = p.first + run.from * unit;
+            sp.count = run.n * unit;
+            Draw(sp);
+        }
+        hud_splitting_ = false;
+        return true;
     }
     // Moves and resizes the viewport and scissor of a HUD draw in a zone the player changed. `fe` is the game's
     // frame size; the 1280x720 layout is the whole frame, or the centred 16:9 box when `boxed` (aspect_ratio).
@@ -9953,6 +10179,14 @@ private:
     uint64_t hud_layout_draws_ = 0;
     uint64_t hud_zone_draws_[dsr::hud::kGroups] = {};
     bool hud_zone_logged_[dsr::hud::kGroups] = {};
+    dsr::hud::ZoneMap hud_zones_;             // learned extents of the zones (render thread only)
+    int hud_prev_group_ = -1;                 // zone of the last measured HUD draw of this frame
+    uint64_t hud_prev_vs_ = 0;                // its vertex shader
+    bool hud_splitting_ = false;              // HudSplit is drawing its pieces
+    std::vector<int> hud_split_groups_;
+    uint64_t hud_left_[3] = {};               // HUD draws left in place (cannot be read / no zone / after a menu draw)
+    uint64_t hud_blind_joined_ = 0, hud_edge_joined_ = 0, hud_splits_ = 0;
+    std::set<uint64_t> hud_left_logged_;
     int viewports_logged_ = 0;
     int image_binds_logged_ = 0;
     std::set<uint64_t> mismatch_logged_;
