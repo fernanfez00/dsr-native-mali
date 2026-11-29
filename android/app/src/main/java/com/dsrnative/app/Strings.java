@@ -731,6 +731,38 @@ final class Strings {
                 "Vibração curta sempre que um botão é pressionado.", "Короткая вибрация при каждом нажатии кнопки.",
                 "ボタンを押すたびに短く振動します。", "버튼을 누를 때마다 짧게 진동합니다.", "每次按下按键时短暂振动。",
                 "每次按下按鍵時短暫震動。");
+        put("haptic_s", "Vibration strength", "Intensité de la vibration", "Vibrationsstärke", "Intensità vibrazione",
+                "Intensidad de vibración", "Intensidade da vibração", "Сила вибрации", "振動の強さ", "진동 세기", "振动强度",
+                "震動強度");
+        put("haptic_light", "Light", "Légère", "Leicht", "Leggera", "Suave", "Suave", "Слабая", "弱", "약하게", "轻", "輕");
+        put("haptic_mid", "Medium", "Moyenne", "Mittel", "Media", "Media", "Média", "Средняя", "中", "보통", "中", "中");
+        put("haptic_strong", "Strong", "Forte", "Stark", "Forte", "Fuerte", "Forte", "Сильная", "強", "강하게", "强", "強");
+        put("dyn_t", "Dynamic stick", "Stick dynamique", "Dynamischer Stick", "Stick dinamico", "Stick dinámico",
+                "Stick dinâmico", "Динамический стик", "ダイナミックスティック", "다이내믹 스틱", "动态摇杆", "動態搖桿");
+        put("dyn_n", "The left stick appears under your finger wherever you touch the left half of the screen.",
+                "Le stick gauche apparaît sous votre doigt là où vous touchez la moitié gauche de l'écran.",
+                "Der linke Stick erscheint unter dem Finger, wo Sie die linke Bildschirmhälfte berühren.",
+                "Lo stick sinistro compare sotto il dito dove tocchi la metà sinistra dello schermo.",
+                "El stick izquierdo aparece bajo tu dedo donde toques la mitad izquierda de la pantalla.",
+                "O stick esquerdo aparece sob o dedo onde você tocar na metade esquerda da tela.",
+                "Левый стик появляется под пальцем в любом месте левой половины экрана.",
+                "画面の左半分をタッチした場所に左スティックが現れます。",
+                "화면 왼쪽 절반을 터치한 곳에 왼쪽 스틱이 나타납니다.",
+                "触摸屏幕左半边的任意位置，左摇杆会出现在手指下。",
+                "觸碰螢幕左半邊的任意位置，左搖桿會出現在手指下。");
+        put("haptic_m", "Vibration method", "Méthode de vibration", "Vibrationsmethode", "Metodo di vibrazione",
+                "Método de vibración", "Método de vibração", "Способ вибрации", "振動の方式", "진동 방식", "振动方式",
+                "震動方式");
+        put("haptic_both", "Both", "Les deux", "Beide", "Entrambi", "Ambos", "Ambos", "Оба", "両方", "둘 다", "两者",
+                "兩者");
+        put("haptic_motor", "Motor", "Moteur", "Motor", "Motore", "Motor", "Motor", "Мотор", "モーター", "모터", "马达",
+                "馬達");
+        put("haptic_sys", "System", "Système", "System", "Sistema", "Sistema", "Sistema", "Система", "システム", "시스템",
+                "系统", "系統");
+        put("dpad_split", "Split D-pad", "Séparer la croix", "Steuerkreuz trennen", "Separa la croce", "Separar cruceta",
+                "Separar direcional", "Разделить крестовину", "十字キーを分離", "방향키 분리", "分开方向键", "分開方向鍵");
+        put("dpad_join", "Join D-pad", "Unir la croix", "Steuerkreuz verbinden", "Unisci la croce", "Unir cruceta",
+                "Unir direcional", "Объединить крестовину", "十字キーを結合", "방향키 결합", "合并方向键", "合併方向鍵");
         put("dup", "Duplicate", "Dupliquer", "Duplizieren", "Duplica", "Duplicar", "Duplicar", "Дублировать", "複製",
                 "복제", "复制", "複製");
         put("dup_del", "Delete copy", "Supprimer la copie", "Kopie löschen", "Elimina copia", "Eliminar copia",

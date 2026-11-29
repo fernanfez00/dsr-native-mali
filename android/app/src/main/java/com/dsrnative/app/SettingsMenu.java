@@ -105,9 +105,13 @@ public final class SettingsMenu {
         TouchControls.sSwipe = !"stick".equals(v.get("touch_camera_mode"));  // swipe by default
         TouchControls.sGpuDraw = "gpu".equals(v.get("touch_draw"));
         TouchControls.sHaptic = "1".equals(v.get("touch_haptic"));
+        TouchControls.setHapticMs(v.get("touch_haptic_ms"));
+        TouchControls.setHapticMode(v.get("touch_haptic_mode"));
+        TouchControls.sDynStick = "1".equals(v.get("touch_stick_dynamic"));
         TouchControls.setLayout(v.get("touch_layout"));
         TouchControls.prepareSkinsDir(settingsPath);
         TouchControls.setSkin(activity, v.get("touch_skin"), settingsPath);
+        TouchControls.logSettings();
         if ("1".equals(v.get("fps_counter"))) FpsCounter.apply(activity, true);
         if (!"0".equals(v.get("keep_alive"))) {  // on unless turned off
             KeepAliveService.apply(activity, true);
@@ -901,7 +905,12 @@ public final class SettingsMenu {
                 TouchControls.SKIN_DEFAULT);
         choice("touch_opacity", Strings.t("opacity_t"), null, new String[] {"0.3", "0.5", "0.7", "1.0"},
                 new String[] {"30%", "50%", "70%", "100%"}, "0.7");
+        toggle("touch_stick_dynamic", Strings.t("dyn_t"), Strings.t("dyn_n"), "1", "0", "0");
         toggle("touch_haptic", Strings.t("haptic_t"), Strings.t("haptic_n"), "1", "0", "0");
+        choice("touch_haptic_mode", Strings.t("haptic_m"), null, new String[] {"both", "vib", "sys"},
+                new String[] {Strings.t("haptic_both"), Strings.t("haptic_motor"), Strings.t("haptic_sys")}, "both");
+        choice("touch_haptic_ms", Strings.t("haptic_s"), null, new String[] {"25", "45", "80"},
+                new String[] {Strings.t("haptic_light"), Strings.t("haptic_mid"), Strings.t("haptic_strong")}, "45");
         choice("touch_camera_mode", Strings.t("cammode_t"), Strings.t("cammode_n"), new String[] {"stick", "swipe"},
                 new String[] {Strings.t("cammode_stick"), Strings.t("cammode_swipe")}, "swipe");
         choice("touch_camera_speed", Strings.t("camspeed_t"), null, new String[] {"0.5", "0.75", "1.0", "1.5", "2.0"},
@@ -909,6 +918,7 @@ public final class SettingsMenu {
                         Strings.t("speed_faster")}, "1.0");
         toggle("touch_camera_invert", Strings.t("invert_t"), null, "1", "0", "0");
         toggle("touch_camera_recenter", Strings.t("drift_t"), Strings.t("drift_n"), "0", "1", "1");
+        note("Touch controls: " + TouchControls.REV);
 
         section(Strings.t("sec_layout"));
         note(Strings.t("layout_n"));
@@ -1567,8 +1577,13 @@ public final class SettingsMenu {
         } else if (key.equals("touch_skin")) {
             TouchControls.setSkin(mA, value, sSettingsPath);
             now = true;
-        } else if (key.equals("touch_haptic")) {
-            TouchControls.sHaptic = "1".equals(value);
+        } else if (key.equals("touch_stick_dynamic")) {
+            TouchControls.sDynStick = "1".equals(value);
+            now = true;
+        } else if (key.equals("touch_haptic") || key.equals("touch_haptic_ms") || key.equals("touch_haptic_mode")) {
+            if (key.equals("touch_haptic")) TouchControls.sHaptic = "1".equals(value);
+            else if (key.equals("touch_haptic_ms")) TouchControls.setHapticMs(value);
+            else TouchControls.setHapticMode(value);
             if (TouchControls.sHaptic) TouchControls.haptic(mA);  // felt right away
             now = true;
         } else if (key.equals("touch_camera_recenter")) {
