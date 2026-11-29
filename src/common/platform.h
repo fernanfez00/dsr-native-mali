@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 // Small hooks the platform layer provides to the runtime.
 
 namespace dsr::platform {
@@ -32,8 +33,35 @@ void ShowNotice(const char* text);
 // On chips with fewer than 4 fast cores only `essential` threads (the game's main thread) are pinned; the others
 // are given all CPUs (dropping a pin inherited from the thread that created them).
 void PreferFastCores(const char* who, bool essential = false);
-// Lets the calling thread run on every CPU (background workers created by pinned threads inherit their pin).
+// Lets the calling thread run on every CPU it may use (background workers created by pinned threads inherit their
+// pin). With fast_core_limit: every CPU but the fast cores left out.
 void UseAllCores();
+// fast_core_limit: keeps the calling thread (and the threads it creates later) off the left-out fast cores. Call early,
+// on the thread that starts the game. No-op without a limit.
+void ApplyCoreLimit();
+// CPUs the app may use (hardware_concurrency less the left-out fast cores).
+int UsableCpus();
+// Fast cores in use (after fast_core_limit); 0: the chip has one kind of core.
+int FastCoreCount();
+// Light helper threads (cpu_scaling): true when helpers should be fewer and kept on the efficiency cores.
+bool LightHelpers();
+// Efficiency cores the app may use (0: none known).
+int SlowCoreCount();
+// Moves the calling thread onto the efficiency cores (false: none known; nothing changed).
+bool UseSlowCores();
+
+// Touch controls drawn on the GPU (settings touch_gpu): Java hands over an atlas of the controls' images
+// (premultiplied RGBA) when their look changes, and the quads to draw (9 floats each: x0, y0, x1, y1 in view pixels,
+// u0, v0, u1, v1 in atlas pixels, alpha) whenever anything moves. The renderer draws them onto each presented frame.
+void SetTouchAtlas(const uint8_t* rgba, int w, int h);
+void SetTouchQuads(const float* quads, int count, int view_w, int view_h);
+// Renderer: the quads (copied), and the atlas when its version differs from `have` (else left alone). Returns the
+// atlas version (0: none yet).
+uint64_t TakeTouchOverlay(uint64_t have, std::vector<uint8_t>* atlas, int* aw, int* ah, std::vector<float>* quads,
+                          int* view_w, int* view_h);
+// -1: the renderer cannot draw them (Android draws them), 0: not known yet, 1: the renderer draws them.
+void SetTouchGpuState(int state);
+int TouchGpuState();
 // On chips with fewer than 4 fast cores: drops a fast-core pin inherited from the creating thread (game threads).
 void ReleaseInheritedPin();
 

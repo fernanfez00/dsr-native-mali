@@ -413,6 +413,7 @@ void LogDeviceInfo() {
     "# on devices below 60 fps), fifo_relaxed (vsync, tears when a frame is late),\n"                         \
     "# immediate (no vsync, can tear). Falls back to fifo if the device does not offer the mode.\n"
 
+bool g_touch_gpu_setting = true;  // settings touch_gpu (read by the touch controls before the game's config is set)
 bool g_face_by_position = false;  // `face_buttons` setting (see KeyToButton)
 // Touch controls settings (see TOUCH_HELP).
 struct TouchSettings {
@@ -571,6 +572,9 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "pin_render_thread")) cfg->pin_render_thread = v != 0;
             else if (!strcmp(key, "record_thread")) cfg->record_thread = v != 0;
             else if (!strcmp(key, "fast_cores")) cfg->fast_cores = v != 0;
+            else if (!strcmp(key, "cpu_scaling")) cfg->cpu_scaling = std::clamp(v, 0, 2);
+            else if (!strcmp(key, "fast_core_limit")) cfg->fast_core_limit = std::clamp(v, 0, 16);
+            else if (!strcmp(key, "touch_gpu")) g_touch_gpu_setting = cfg->touch_gpu = v != 0;
             else if (!strcmp(key, "gpu_compression")) cfg->gpu_compression = v != 0;
             else if (!strcmp(key, "audio_smooth")) cfg->audio_smooth = v != 0;
             else if (!strcmp(key, "lrz_workaround")) cfg->lrz_workaround = v != 0;
@@ -644,7 +648,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             } else if (!strcmp(key, "mailbox_pacing")) {
                 cfg->mailbox_pacing = v != 0;
             } else if (!strcmp(key, "split_submit")) {
-                cfg->split_submit = v != 0;
+                cfg->split_submit = std::clamp(v, 0, 2);
             } else if (!strcmp(key, "mailbox_margin")) {
                 cfg->mailbox_margin_ms = std::clamp(atof(value), 0.0, 30.0);
             } else if (!strcmp(key, "present_mode")) {
@@ -753,6 +757,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
          int(cfg->sharp_hud), int(cfg->fsr), int(cfg->fsr_half), cfg->fxaa, cfg->shadow_quality, cfg->anisotropy, cfg->skip_hidden,
          int(cfg->skip_prepass), int(cfg->bc_astc), cfg->astc_block, cfg->mali_bc, int(cfg->bc3_etc2), cfg->tex_cache_mb, cfg->geo_cache_mb, int(cfg->geo_watch),
          int(cfg->performance_mode), int(cfg->late_depth));
+    LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d", cfg->cpu_scaling,
+         cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu));
     if (!g_custom_game_dir.empty()) LOGI(kTag, "settings: game_dir %s", g_custom_game_dir.c_str());
     LOGI(kTag, "settings: touch controls %s, opacity %.2f, camera speed %.2f%s", g_touch.enabled ? "on" : "off",
          g_touch.opacity, g_touch.camera_speed, g_touch.camera_invert ? ", camera inverted" : "");
@@ -1122,6 +1128,30 @@ JNIEnv* GlueEnv(android_app* app) {
 }
 
 // Creates the overlay (TouchControls.attach) on the app glue thread, once the game starts.
+// Touch controls drawn on the GPU (settings touch_gpu): the atlas of their images (a direct ByteBuffer of
+// premultiplied RGBA), the quads to draw, and whether the renderer draws them (1), cannot (-1) or not yet (0).
+void JNICALL TouchNativeAtlas(JNIEnv* env, jclass, jobject buffer, jint w, jint h) {
+    const auto* p = static_cast<const uint8_t*>(buffer ? env->GetDirectBufferAddress(buffer) : nullptr);
+    const jlong cap = buffer ? env->GetDirectBufferCapacity(buffer) : 0;
+    if (!p || w <= 0 || h <= 0 || cap < jlong(w) * jlong(h) * 4) return;
+    dsr::platform::SetTouchAtlas(p, w, h);
+}
+void JNICALL TouchNativeQuads(JNIEnv* env, jclass, jfloatArray quads, jint count, jint view_w, jint view_h) {
+    if (!quads || count <= 0) {
+        dsr::platform::SetTouchQuads(nullptr, 0, view_w, view_h);
+        return;
+    }
+    const jsize len = env->GetArrayLength(quads);
+    count = std::min<jint>(count, len / 9);
+    float buf[9 * 64];
+    count = std::min<jint>(count, 64);
+    env->GetFloatArrayRegion(quads, 0, count * 9, buf);
+    dsr::platform::SetTouchQuads(buf, count, view_w, view_h);
+}
+jint JNICALL TouchNativeGpuState(JNIEnv*, jclass) {
+    return g_touch_gpu_setting ? dsr::platform::TouchGpuState() : -1;
+}
+
 void StartTouchControls(android_app* app) {
     JNIEnv* env = GlueEnv(app);
     if (!env) return;
@@ -1143,8 +1173,12 @@ void StartTouchControls(android_app* app) {
         {const_cast<char*>("nativeState"), const_cast<char*>("(IFFFF)V"), reinterpret_cast<void*>(&TouchNativeState)},
         {const_cast<char*>("nativeVisible"), const_cast<char*>("(Z)V"), reinterpret_cast<void*>(&TouchNativeVisible)},
         {const_cast<char*>("nativeLog"), const_cast<char*>("(Ljava/lang/String;)V"), reinterpret_cast<void*>(&TouchNativeLog)},
+        {const_cast<char*>("nativeAtlas"), const_cast<char*>("(Ljava/nio/ByteBuffer;II)V"),
+         reinterpret_cast<void*>(&TouchNativeAtlas)},
+        {const_cast<char*>("nativeQuads"), const_cast<char*>("([FIII)V"), reinterpret_cast<void*>(&TouchNativeQuads)},
+        {const_cast<char*>("nativeGpuState"), const_cast<char*>("()I"), reinterpret_cast<void*>(&TouchNativeGpuState)},
     };
-    if (env->RegisterNatives(cls, methods, 3) != JNI_OK || env->ExceptionCheck()) {
+    if (env->RegisterNatives(cls, methods, 6) != JNI_OK || env->ExceptionCheck()) {
         env->ExceptionClear();
         LOGW(kTag, "touch controls: could not register natives");
         return;

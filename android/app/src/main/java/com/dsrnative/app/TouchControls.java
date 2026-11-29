@@ -47,6 +47,12 @@ public final class TouchControls extends View implements InputManager.InputDevic
     static native void nativeState(int buttons, float lx, float ly, float rx, float ry);
     static native void nativeVisible(boolean visible);
     static native void nativeLog(String text);  // a line for our log (diagnostics)
+    // Drawn by the game's renderer (settings.txt touch_gpu): the atlas of the controls' images (premultiplied RGBA),
+    // the quads to draw (9 floats each: x0, y0, x1, y1, u0, v0, u1, v1 in pixels, alpha), and whether the renderer
+    // draws them (1), cannot (-1) or has not said yet (0).
+    static native void nativeAtlas(java.nio.ByteBuffer rgba, int w, int h);
+    static native void nativeQuads(float[] quads, int count, int viewW, int viewH);
+    static native int nativeGpuState();
 
     private static TouchControls sView;
     /** settings.txt touch_camera_recenter: a thumb resting on the camera stick brings it back to the centre. */
@@ -288,6 +294,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
                     sView = null;
                     v.releaseAll();
                     nativeVisible(false);
+                    clearGpuQuads();
                     InputManager im = (InputManager) activity.getSystemService(Context.INPUT_SERVICE);
                     if (im != null) im.unregisterInputDeviceListener(v);
                     try {
@@ -615,6 +622,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
             post(() -> touchLog("touch controls drawn on the " + (isHardwareAccelerated() ? "GPU" : "CPU")));
             sView = this;
             nativeVisible(mShown);
+            mHandler.postDelayed(mGpuPoll, 200);
         } catch (Exception e) {
             android.util.Log.w("DSRNative", "touch controls: could not add the overlay", e);
         }
@@ -1431,6 +1439,11 @@ public final class TouchControls extends View implements InputManager.InputDevic
 
     @Override
     protected void onDraw(Canvas c) {
+        if (mGpuActive && !mEditing) {  // the renderer draws them: this layer stays clear
+            mCpuHolds = false;
+            return;
+        }
+        mCpuHolds = mShown;
         if (!mShown) return;
         // The opacity, over the redrawn area only.
         final int sc = mOpacity < 0.999f
@@ -1446,70 +1459,301 @@ public final class TouchControls extends View implements InputManager.InputDevic
         // Stick (the knob stays inside the ring).
         final float bx = mStickBaseX, by = mStickBaseY;
         final boolean stickSel = mEditing && ("stick".equals(mDragGroup) || "stick".equals(mSelGroup));
-        if (stickSel || !drawSkin(c, skin, "stick_base", mStickPointer >= 0, bx, by, 2 * mStickRadius,
-                2 * mStickRadius, 255)) {
-            mFill.setColor(stickSel ? 0xA0C9A55C : 0x40000000);
-            c.drawCircle(bx, by, mStickRadius, mFill);
-            c.drawCircle(bx, by, mStickRadius, mStroke);
-        }
-        float kx = bx, ky = by;
-        if (mStickPointer >= 0) {
-            float dx = mStickX - bx, dy = mStickY - by, len = (float) Math.sqrt(dx * dx + dy * dy);
-            if (len > mStickRadius) {
-                dx = dx / len * mStickRadius;
-                dy = dy / len * mStickRadius;
-            }
-            kx = bx + dx;
-            ky = by + dy;
-        }
-        if (!drawSkin(c, skin, "stick_nub", mStickPointer >= 0, kx, ky, mStickRadius, mStickRadius, 255)) {
-            mFill.setColor(mStickPointer >= 0 ? 0xA0FFFFFF : 0x60FFFFFF);
-            c.drawCircle(kx, ky, mStickRadius * 0.45f, mFill);
-        }
+        drawStickBase(c, skin, bx, by, mStickPointer >= 0, stickSel);
+        float[] k = knob();
+        drawStickNub(c, skin, k[0], k[1], mStickPointer >= 0);
         // Camera stick, only while touched, faint: 10% opaque on screen (whatever touch_opacity is). Nothing is
         // drawn for the swipe camera.
         if (mRStickPointer >= 0 && !sSwipe) {
             final int a = Math.max(1, Math.min(255, Math.round(255 * 0.10f / Math.max(0.1f, mOpacity))));
             // A skin's camera ring is an image of its own: shown at 40% (the plain one, a faint outline, at 10%).
             final int sa = Math.max(1, Math.min(255, Math.round(255 * 0.40f / Math.max(0.1f, mOpacity))));
-            if (!drawSkin(c, skin, "ring", false, mRBaseX, mRBaseY, 2 * mRRadius, 2 * mRRadius, sa)) {
-                mFill.setColor(a << 24);
-                c.drawCircle(mRBaseX, mRBaseY, mRRadius, mFill);
-                mStroke.setAlpha(a);
-                c.drawCircle(mRBaseX, mRBaseY, mRRadius, mStroke);
-                mStroke.setAlpha(0xFF);
-            }
-            float dx = mRX - mRBaseX, dy = mRY - mRBaseY, len = (float) Math.sqrt(dx * dx + dy * dy);
-            if (len > mRRadius) {
-                dx = dx / len * mRRadius;
-                dy = dy / len * mRRadius;
-            }
-            if (!drawSkin(c, skin, "stick_nub", true, mRBaseX + dx, mRBaseY + dy, mRRadius, mRRadius, sa)) {
-                mFill.setColor((a << 24) | 0xFFFFFF);
-                c.drawCircle(mRBaseX + dx, mRBaseY + dy, mRRadius * 0.45f, mFill);
-            }
+            drawCamRing(c, skin, mRBaseX, mRBaseY, a, sa);
+            float[] rk = camKnob();
+            drawCamNub(c, skin, rk[0], rk[1], a, sa);
         }
         // Buttons.
         for (Button b : mButtons) {
-            boolean on = b.pressCount > 0;
             boolean sel = mEditing && (b.group.equals(mDragGroup) || b.group.equals(mSelGroup));
-            if (!sel && drawSkin(c, skin, skinName(b.bit), on, b.cx, b.cy, b.w, b.round ? b.w : b.h, 255)) continue;
-            mFill.setColor(sel ? 0xC0C9A55C : on ? 0x90FFFFFF : 0x50000000);
-            if (b.round) {
-                c.drawCircle(b.cx, b.cy, b.w / 2, mFill);
-                c.drawCircle(b.cx, b.cy, b.w / 2, mStroke);
-            } else {
-                mRect.set(b.cx - b.w / 2, b.cy - b.h / 2, b.cx + b.w / 2, b.cy + b.h / 2);
-                float r = Math.min(b.w, b.h) * 0.3f;
-                c.drawRoundRect(mRect, r, r, mFill);
-                c.drawRoundRect(mRect, r, r, mStroke);
-            }
-            mText.setColor(on ? 0xFF000000 : 0xFFFFFFFF);
-            float size = mText.getTextSize();
-            if (b.label.length() > 2) mText.setTextSize(size * 0.7f);
-            c.drawText(b.label, b.cx, b.cy - (mText.descent() + mText.ascent()) / 2, mText);
-            mText.setTextSize(size);
+            drawButton(c, skin, b, b.cx, b.cy, b.pressCount > 0, sel);
         }
         if (mEditing) drawEditor(c);
+    }
+
+    /** Where the stick's knob is drawn (inside its ring). */
+    private float[] knob() {
+        final float bx = mStickBaseX, by = mStickBaseY;
+        if (mStickPointer < 0) return new float[] {bx, by};
+        float dx = mStickX - bx, dy = mStickY - by, len = (float) Math.sqrt(dx * dx + dy * dy);
+        if (len > mStickRadius) {
+            dx = dx / len * mStickRadius;
+            dy = dy / len * mStickRadius;
+        }
+        return new float[] {bx + dx, by + dy};
+    }
+
+    /** Where the camera stick's knob is drawn. */
+    private float[] camKnob() {
+        float dx = mRX - mRBaseX, dy = mRY - mRBaseY, len = (float) Math.sqrt(dx * dx + dy * dy);
+        if (len > mRRadius) {
+            dx = dx / len * mRRadius;
+            dy = dy / len * mRRadius;
+        }
+        return new float[] {mRBaseX + dx, mRBaseY + dy};
+    }
+
+    // ---- the controls' parts, drawn at a given centre (on screen, or into the renderer's atlas) ----
+
+    private void drawStickBase(Canvas c, Map<String, Bitmap> skin, float x, float y, boolean on, boolean sel) {
+        if (sel || !drawSkin(c, skin, "stick_base", on, x, y, 2 * mStickRadius, 2 * mStickRadius, 255)) {
+            mFill.setColor(sel ? 0xA0C9A55C : 0x40000000);
+            c.drawCircle(x, y, mStickRadius, mFill);
+            c.drawCircle(x, y, mStickRadius, mStroke);
+        }
+    }
+
+    private void drawStickNub(Canvas c, Map<String, Bitmap> skin, float x, float y, boolean on) {
+        if (!drawSkin(c, skin, "stick_nub", on, x, y, mStickRadius, mStickRadius, 255)) {
+            mFill.setColor(on ? 0xA0FFFFFF : 0x60FFFFFF);
+            c.drawCircle(x, y, mStickRadius * 0.45f, mFill);
+        }
+    }
+
+    private void drawCamRing(Canvas c, Map<String, Bitmap> skin, float x, float y, int a, int sa) {
+        if (!drawSkin(c, skin, "ring", false, x, y, 2 * mRRadius, 2 * mRRadius, sa)) {
+            mFill.setColor(a << 24);
+            c.drawCircle(x, y, mRRadius, mFill);
+            mStroke.setAlpha(a);
+            c.drawCircle(x, y, mRRadius, mStroke);
+            mStroke.setAlpha(0xFF);
+        }
+    }
+
+    private void drawCamNub(Canvas c, Map<String, Bitmap> skin, float x, float y, int a, int sa) {
+        if (!drawSkin(c, skin, "stick_nub", true, x, y, mRRadius, mRRadius, sa)) {
+            mFill.setColor((a << 24) | 0xFFFFFF);
+            c.drawCircle(x, y, mRRadius * 0.45f, mFill);
+        }
+    }
+
+    private void drawButton(Canvas c, Map<String, Bitmap> skin, Button b, float x, float y, boolean on, boolean sel) {
+        if (!sel && drawSkin(c, skin, skinName(b.bit), on, x, y, b.w, b.round ? b.w : b.h, 255)) return;
+        mFill.setColor(sel ? 0xC0C9A55C : on ? 0x90FFFFFF : 0x50000000);
+        if (b.round) {
+            c.drawCircle(x, y, b.w / 2, mFill);
+            c.drawCircle(x, y, b.w / 2, mStroke);
+        } else {
+            mRect.set(x - b.w / 2, y - b.h / 2, x + b.w / 2, y + b.h / 2);
+            float r = Math.min(b.w, b.h) * 0.3f;
+            c.drawRoundRect(mRect, r, r, mFill);
+            c.drawRoundRect(mRect, r, r, mStroke);
+        }
+        mText.setColor(on ? 0xFF000000 : 0xFFFFFFFF);
+        float size = mText.getTextSize();
+        if (b.label.length() > 2) mText.setTextSize(size * 0.7f);
+        c.drawText(b.label, x, y - (mText.descent() + mText.ascent()) / 2, mText);
+        mText.setTextSize(size);
+    }
+
+    // ---- drawn by the game's renderer (settings.txt touch_gpu) ------------------------------------------------------
+    // Drawing on the CPU redrew part of a screen-sized layer at every touch, which the compositor then blended over
+    // each frame. Now each part's look (pressed and not) is drawn once into an atlas, sent when the look changes
+    // (size, skin, layout), and at every change only the parts' places go to the renderer, which draws them onto the
+    // frame with the game's GPU driver. While the layout editor is open (or the renderer cannot draw them) they are
+    // drawn here as before.
+    private static final int SP_BASE = 0, SP_BASE_ON = 1, SP_NUB = 2, SP_NUB_ON = 3, SP_RING = 4, SP_RNUB = 5,
+            SP_BUTTONS = 6;  // button i: SP_BUTTONS + 2 i (+ 1 pressed)
+    private int[] mSprites;  // per sprite: x, y, w, h in the atlas
+    private String mAtlasSig;
+    private final float[] mQuads = new float[9 * 64];
+    private boolean mGpuActive;  // the renderer draws the controls
+    private boolean mCpuHolds;   // this view's layer still shows controls drawn here
+    private final Runnable mGpuPoll = new Runnable() {
+        @Override
+        public void run() {
+            if (sView != TouchControls.this) return;
+            publishGpu();
+            if (gpuState() == 0) mHandler.postDelayed(this, 200);  // until the renderer says whether it draws them
+        }
+    };
+
+    private static int gpuState() {
+        if (sGpuDraw) return -1;  // touch_draw = gpu: Android's OpenGL renderer draws them
+        try {
+            return nativeGpuState();
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    private static void clearGpuQuads() {
+        try {
+            nativeQuads(null, 0, 1, 1);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public void invalidate() {
+        if (mButtons == null) {  // during View's constructor
+            super.invalidate();
+            return;
+        }
+        publishGpu();
+        if (!mGpuActive || mEditing || mCpuHolds) super.invalidate();
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void invalidate(int l, int t, int r, int b) {
+        if (mButtons == null) {
+            super.invalidate(l, t, r, b);
+            return;
+        }
+        publishGpu();
+        if (mCpuHolds && mGpuActive && !mEditing) super.invalidate();  // the whole layer, to clear it
+        else if (!mGpuActive || mEditing) super.invalidate(l, t, r, b);
+    }
+
+    private void setGpuActive(boolean active) {
+        if (active == mGpuActive) return;
+        mGpuActive = active;
+        touchLog("touch controls drawn " + (active ? "by the game's renderer (its GPU driver)" : "by Android on the CPU"));
+        super.invalidate();  // drawn here again, or cleared
+    }
+
+    /** Sends the controls' places to the renderer (and their atlas when their look changed). */
+    private void publishGpu() {
+        if (mEditTemp || (sView != null && sView != this)) return;
+        final int state = gpuState();
+        if (state < 0) {
+            setGpuActive(false);
+            return;
+        }
+        final int vw = getWidth(), vh = getHeight();
+        try {
+            if (!mShown || mEditing || vw <= 0 || vh <= 0) {
+                nativeQuads(null, 0, Math.max(1, vw), Math.max(1, vh));
+            } else {
+                ensureAtlas();
+                int n = 0;
+                final float o = mOpacity;
+                final boolean stickOn = mStickPointer >= 0;
+                n = addQuad(n, stickOn ? SP_BASE_ON : SP_BASE, mStickBaseX, mStickBaseY, o);
+                float[] k = knob();
+                n = addQuad(n, stickOn ? SP_NUB_ON : SP_NUB, k[0], k[1], o);
+                if (mRStickPointer >= 0 && !sSwipe) {
+                    final Map<String, Bitmap> skin = sSkin;
+                    n = addQuad(n, SP_RING, mRBaseX, mRBaseY, skin.containsKey("ring") ? 0.40f : 0.10f);
+                    float[] rk = camKnob();
+                    n = addQuad(n, SP_RNUB, rk[0], rk[1],
+                            skin.containsKey("stick_nub") || skin.containsKey("stick_nub_lit") ? 0.40f : 0.10f);
+                }
+                for (int i = 0; i < mButtons.size(); i++) {
+                    Button b = mButtons.get(i);
+                    n = addQuad(n, SP_BUTTONS + 2 * i + (b.pressCount > 0 ? 1 : 0), b.cx, b.cy, o);
+                }
+                nativeQuads(mQuads, n, vw, vh);
+            }
+        } catch (Throwable t) {
+            setGpuActive(false);
+            return;
+        }
+        setGpuActive(state > 0);
+    }
+
+    private int addQuad(int n, int sprite, float cx, float cy, float alpha) {
+        if (mSprites == null || n >= 64 || 4 * sprite + 3 >= mSprites.length) return n;
+        final int x = mSprites[4 * sprite], y = mSprites[4 * sprite + 1];
+        final int w = mSprites[4 * sprite + 2], h = mSprites[4 * sprite + 3];
+        final int i = 9 * n;
+        final float x0 = cx - w / 2f, y0 = cy - h / 2f;
+        mQuads[i] = x0;
+        mQuads[i + 1] = y0;
+        mQuads[i + 2] = x0 + w;
+        mQuads[i + 3] = y0 + h;
+        mQuads[i + 4] = x;
+        mQuads[i + 5] = y;
+        mQuads[i + 6] = x + w;
+        mQuads[i + 7] = y + h;
+        mQuads[i + 8] = alpha;
+        return n + 1;
+    }
+
+    /** Draws every part's looks into an atlas and sends it, when the looks changed. */
+    private void ensureAtlas() {
+        final Map<String, Bitmap> skin = sSkin;
+        StringBuilder sig = new StringBuilder();
+        sig.append(System.identityHashCode(skin)).append('/').append(mStickRadius).append('/').append(mRRadius)
+                .append('/').append(mText.getTextSize()).append('/').append(mStroke.getStrokeWidth());
+        for (Button b : mButtons)
+            sig.append('|').append(b.w).append(',').append(b.h).append(',').append(b.round).append(',').append(b.bit);
+        final String key = sig.toString();
+        if (key.equals(mAtlasSig) && mSprites != null) return;
+        // Sizes: each part's box plus room for its outline.
+        final int pad = (int) Math.ceil(mStroke.getStrokeWidth()) + 3;
+        final int count = SP_BUTTONS + 2 * mButtons.size();
+        int[] wh = new int[2 * count];
+        int base = (int) Math.ceil(2 * mStickRadius) + 2 * pad, nub = (int) Math.ceil(mStickRadius) + 2 * pad;
+        int ring = (int) Math.ceil(2 * mRRadius) + 2 * pad, rnub = (int) Math.ceil(mRRadius) + 2 * pad;
+        int[] sq = {base, base, nub, nub, ring, rnub};
+        for (int i = 0; i < SP_BUTTONS; i++) wh[2 * i] = wh[2 * i + 1] = Math.max(1, sq[i]);
+        for (int i = 0; i < mButtons.size(); i++) {
+            Button b = mButtons.get(i);
+            int w = (int) Math.ceil(b.w) + 2 * pad, h = (int) Math.ceil(b.round ? b.w : b.h) + 2 * pad;
+            for (int s = 0; s < 2; s++) {
+                wh[2 * (SP_BUTTONS + 2 * i + s)] = Math.max(1, w);
+                wh[2 * (SP_BUTTONS + 2 * i + s) + 1] = Math.max(1, h);
+            }
+        }
+        // Shelf packing, 1 pixel apart.
+        int atlasW = 2048;
+        for (int i = 0; i < count; i++) atlasW = Math.max(atlasW, wh[2 * i] + 2);
+        int[] rects = new int[4 * count];
+        int x = 1, y = 1, shelf = 0;
+        for (int i = 0; i < count; i++) {
+            int w = wh[2 * i], h = wh[2 * i + 1];
+            if (x + w + 1 > atlasW) {
+                x = 1;
+                y += shelf + 1;
+                shelf = 0;
+            }
+            rects[4 * i] = x;
+            rects[4 * i + 1] = y;
+            rects[4 * i + 2] = w;
+            rects[4 * i + 3] = h;
+            x += w + 1;
+            shelf = Math.max(shelf, h);
+        }
+        final int atlasH = Math.max(1, y + shelf + 1);
+        Bitmap bm;
+        try {
+            bm = Bitmap.createBitmap(atlasW, atlasH, Bitmap.Config.ARGB_8888);
+        } catch (OutOfMemoryError e) {
+            return;
+        }
+        Canvas c = new Canvas(bm);
+        // Drawn fully opaque (the camera stick's faintness and the opacity setting are the quads' alpha).
+        for (int i = 0; i < count; i++) {
+            float cx = rects[4 * i] + rects[4 * i + 2] / 2f, cy = rects[4 * i + 1] + rects[4 * i + 3] / 2f;
+            switch (i) {
+                case SP_BASE: drawStickBase(c, skin, cx, cy, false, false); break;
+                case SP_BASE_ON: drawStickBase(c, skin, cx, cy, true, false); break;
+                case SP_NUB: drawStickNub(c, skin, cx, cy, false); break;
+                case SP_NUB_ON: drawStickNub(c, skin, cx, cy, true); break;
+                case SP_RING: drawCamRing(c, skin, cx, cy, 255, 255); break;
+                case SP_RNUB: drawCamNub(c, skin, cx, cy, 255, 255); break;
+                default: {
+                    int bi = (i - SP_BUTTONS) / 2;
+                    drawButton(c, skin, mButtons.get(bi), cx, cy, ((i - SP_BUTTONS) & 1) == 1, false);
+                }
+            }
+        }
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocateDirect(atlasW * atlasH * 4);
+        bm.copyPixelsToBuffer(buf);  // premultiplied RGBA
+        bm.recycle();
+        nativeAtlas(buf, atlasW, atlasH);
+        mSprites = rects;
+        mAtlasSig = key;
     }
 }

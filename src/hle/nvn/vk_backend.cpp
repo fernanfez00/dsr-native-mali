@@ -1692,6 +1692,7 @@ public:
         Publish();
         NextSlot();
         if (++presented_ == 1) LOGI(kTag, "first frame on screen");
+        SplitAutoCheck();
         dsr::platform::CountFrameShown();
         // settings test_gpu_lost: act as if the GPU had been lost, every that many seconds (tests the recovery).
         if (const int every = dsr::GetRuntime().config.test_gpu_lost; every > 0) {
@@ -1844,6 +1845,7 @@ private:
             }
             img = Image{};
         };
+        TouchReleaseAll();
         if (swapchain_) vkDestroySwapchainKHR(d, swapchain_, nullptr);
         swapchain_ = VK_NULL_HANDLE;
         sc_images_.clear();
@@ -2211,8 +2213,9 @@ private:
                            &blit, w == pj.sw && h == pj.sh ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
         }
         const bool check = pj.src && PresentCheckRecord(sc, pj);
-        CmdImageBarrier(cmd_, sc, check ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        const VkImageLayout sc_layout = check ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        // The touch controls on top (their render pass leaves the image ready to present).
+        if (!TouchDraw(idx, sc, sc_layout)) CmdImageBarrier(cmd_, sc, sc_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         MailboxHold();
         SubmitSlot(i, acquire_sem_, render_sem_);
         if (check) PresentCheckRead();
@@ -2750,6 +2753,7 @@ private:
     // ======================================================================================================
     void DestroySwapchain(bool and_surface) {
         if (device_) vkDeviceWaitIdle(device_);
+        TouchReleaseSwapchain();
         if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
         swapchain_ = VK_NULL_HANDLE;
         sc_images_.clear();
@@ -2921,6 +2925,7 @@ private:
         mailbox_ = ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR && dsr::GetRuntime().config.mailbox_pacing;
         if (mailbox_) g_vsync.Start();
         sc_extent_ = extent;
+        sc_format_ = fmt.format;
         uint32_t ni = 0;
         vkGetSwapchainImagesKHR(device_, swapchain_, &ni, nullptr);
         sc_images_.resize(ni);
@@ -4474,7 +4479,8 @@ private:
     int splits_in_list_ = 0;
     uint64_t splits_ = 0;
     void MaybeSplitSubmit() {
-        if (!recording_ || !dsr::GetRuntime().config.split_submit || splits_in_list_ >= kMaxSplits ||
+        const int mode = dsr::GetRuntime().config.split_submit;
+        if (!recording_ || mode == 0 || (mode == 2 && !split_auto_on_) || splits_in_list_ >= kMaxSplits ||
             prof_state_ == kProfRecording || capture_active_ || drawn_ - split_from_draw_ < kSplitDraws)
             return;
         Slot& next = slots_[(slot_ + 1) % kSlots];
@@ -4525,6 +4531,41 @@ private:
                      std::chrono::duration<double>(now - gpu_empty_since_).count());
         }
     }
+    // split_submit 2 (automatic): splitting a list lets the GPU start while the CPU is still translating the rest,
+    // which helps only when the GPU waits for the CPU. A GPU that is busy all the time (the frame rate set by the GPU:
+    // most phones below the flagships) gains nothing, and every extra submission costs time in the driver (more on
+    // older drivers). Every 5 s: off when the GPU was busy over 90% of the time or a submission took over 0.5 ms on
+    // average; on again below 75% with cheap submissions.
+    bool split_auto_on_ = true;
+    double split_gpu_ms_ = 0;
+    std::atomic<uint64_t> split_submit_ns_{0}, split_submit_calls_{0};
+    std::chrono::steady_clock::time_point split_window_{};
+    int split_changes_logged_ = 0;
+    void SplitAutoCheck() {
+        if (dsr::GetRuntime().config.split_submit != 2) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (split_window_ == std::chrono::steady_clock::time_point{}) {
+            split_window_ = now;
+            return;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(now - split_window_).count();
+        if (ms < 5000.0) return;
+        const double busy = split_gpu_ms_ / ms;
+        const uint64_t calls = split_submit_calls_.exchange(0), ns = split_submit_ns_.exchange(0);
+        const double submit_ms = calls ? ns / 1e6 / double(calls) : 0.0;
+        split_gpu_ms_ = 0;
+        split_window_ = now;
+        const bool on = split_auto_on_ ? (busy <= 0.90 && submit_ms <= 0.5) : (busy < 0.75 && submit_ms <= 0.5);
+        if (on != split_auto_on_) {
+            split_auto_on_ = on;
+            if (split_changes_logged_++ < 20)
+                LOGI(kTag, "split_submit auto: %s (GPU busy %.0f%% of the last %.0f s, %.2f ms per submission)",
+                     on ? "frames split again (the GPU waited for the CPU)"
+                        : busy > 0.90 ? "frames sent whole (the GPU is busy all the time: splitting gains nothing)"
+                                      : "frames sent whole (submissions are slow on this driver)",
+                     busy * 100.0, ms / 1000.0, submit_ms);
+        }
+    }
     void CollectGpuTime(Slot& sl) {
         if (!sl.ts || !sl.ts_written) return;
         sl.ts_written = false;
@@ -4535,6 +4576,7 @@ private:
         if (qr == VK_SUCCESS && t[1] > t[0]) {
             const double ms = double(t[1] - t[0]) * props_.limits.timestampPeriod / 1e6;
             gpu_busy_ms_ += ms;
+            split_gpu_ms_ += ms;
             // A list split into several submissions (split_submit): its parts' time goes with its last part, so a
             // list still counts whole (fps = auto); mailbox pacing estimates from the last part alone (the earlier
             // ones are done or nearly by the time the frame is presented).
@@ -4596,6 +4638,9 @@ private:
         const auto ts = std::chrono::steady_clock::now();
         VkResult r = vkQueueSubmit(queue_, 1, &si, sl.fence);
         t_submit_.Add(ts);
+        split_submit_ns_.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now() - ts).count()), std::memory_order_relaxed);
+        split_submit_calls_.fetch_add(1, std::memory_order_relaxed);
         NoteLost(r, "vkQueueSubmit");
         if (r != VK_SUCCESS) {
             static std::atomic<bool> logged{false};
@@ -7427,9 +7472,9 @@ private:
         if (!compilers_.empty()) return;
         // 2 threads up to 7 cores, 3 on 8-9, 4 on 10+: phones with many slow cores build new scenery's
         // pipelines sooner (the draws waiting for them are skipped meanwhile).
-        const unsigned hw = std::thread::hardware_concurrency();
-        const int count = std::clamp(int(hw / 2) - 1, 2, 4);
-        LOGI(kTag, "%d pipeline compiler threads (%u CPUs)", count, hw);
+        const int hw = dsr::platform::UsableCpus();
+        const int count = std::clamp(hw / 2 - 1, 2, 4);
+        LOGI(kTag, "%d pipeline compiler threads (%d CPUs)", count, hw);
         for (int i = 0; i < count; i++)
             compilers_.emplace_back([this] {
                 // Every CPU: created by a thread kept on the fast cores, they inherited its pin and, at low
@@ -7807,9 +7852,16 @@ private:
     void StartPrehash() {
         if (!prehash_started_) {
             prehash_started_ = true;
-            const unsigned hw = std::thread::hardware_concurrency();
-            const int n = hw >= 6 ? 3 : hw >= 4 ? 2 : 1;
-            for (int i = 0; i < n; i++) std::thread([this] { PrehashWorker(); }).detach();
+            // Light helpers (cpu_scaling): one worker on the efficiency cores; the render thread hashes what it has not
+            // done in time itself.
+            const int hw = dsr::platform::UsableCpus();
+            const bool light = dsr::platform::LightHelpers();
+            const int n = light ? 1 : hw >= 6 ? 3 : hw >= 4 ? 2 : 1;
+            for (int i = 0; i < n; i++)
+                std::thread([this, light] {
+                    if (light) dsr::platform::UseSlowCores();
+                    PrehashWorker();
+                }).detach();
         }
         // Stop the previous generation: no new jobs are taken, and the ones being hashed finish.
         prehash_next_.store(kNoMoreJobs);
@@ -8885,6 +8937,375 @@ private:
         e.active = e.started = true;
         return sh;
     }
+    // ---- touch controls drawn on the GPU (settings touch_gpu) ---------------------------------------------------
+    // Android drew them on the CPU into a window above the game's (GameActivity is not hardware accelerated: Android's
+    // OpenGL drawing next to our driver failed on an Adreno 630), redrawing a screen-sized layer at each touch and
+    // the compositor blending it over every frame. Now Java draws each control's look once into an atlas
+    // (platform::SetTouchAtlas) and sends only where each one is (platform::SetTouchQuads); the recorder draws them
+    // onto the swapchain image after the frame is copied in: one small render pass, a quad per control.
+    VkShaderModule touch_vs_ = VK_NULL_HANDLE, touch_fs_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout touch_set_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout touch_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool touch_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet touch_set_ = VK_NULL_HANDLE;
+    VkSampler touch_sampler_ = VK_NULL_HANDLE;
+    VkRenderPass touch_rp_ = VK_NULL_HANDLE;
+    VkPipeline touch_pipe_ = VK_NULL_HANDLE;
+    VkFormat touch_fmt_ = VK_FORMAT_UNDEFINED;
+    VkImage touch_img_ = VK_NULL_HANDLE;
+    VkDeviceMemory touch_mem_ = VK_NULL_HANDLE;
+    VkImageView touch_view_ = VK_NULL_HANDLE;
+    VkBuffer touch_stage_ = VK_NULL_HANDLE;
+    VkDeviceMemory touch_stage_mem_ = VK_NULL_HANDLE;
+    int touch_aw_ = 0, touch_ah_ = 0;
+    uint64_t touch_ver_ = 0;  // atlas version uploaded (0: none)
+    std::vector<VkImageView> touch_sc_views_;
+    std::vector<VkFramebuffer> touch_fbs_;
+    std::vector<uint8_t> touch_atlas_;
+    std::vector<float> touch_quads_;
+    bool touch_ready_ = false, touch_failed_ = false;
+    VkFormat sc_format_ = VK_FORMAT_UNDEFINED;
+
+    void TouchFail(const char* why) {
+        touch_failed_ = true;
+        LOGW(kTag, "touch controls on the GPU: %s: Android draws them", why);
+        dsr::platform::SetTouchGpuState(-1);
+    }
+    // The swapchain's views and framebuffers (DestroySwapchain, after the device is idle).
+    void TouchReleaseSwapchain() {
+        for (VkFramebuffer fb : touch_fbs_)
+            if (fb) vkDestroyFramebuffer(device_, fb, nullptr);
+        for (VkImageView v : touch_sc_views_)
+            if (v) vkDestroyImageView(device_, v, nullptr);
+        touch_fbs_.clear();
+        touch_sc_views_.clear();
+    }
+    void TouchReleaseAtlas() {
+        if (touch_view_) vkDestroyImageView(device_, touch_view_, nullptr);
+        if (touch_img_) vkDestroyImage(device_, touch_img_, nullptr);
+        if (touch_mem_) vkFreeMemory(device_, touch_mem_, nullptr);
+        if (touch_stage_) vkDestroyBuffer(device_, touch_stage_, nullptr);
+        if (touch_stage_mem_) vkFreeMemory(device_, touch_stage_mem_, nullptr);
+        touch_view_ = VK_NULL_HANDLE;
+        touch_img_ = VK_NULL_HANDLE;
+        touch_mem_ = touch_stage_mem_ = VK_NULL_HANDLE;
+        touch_stage_ = VK_NULL_HANDLE;
+    }
+    // Everything (ReleaseGpu: the device is going).
+    void TouchReleaseAll() {
+        if (!device_) return;
+        TouchReleaseSwapchain();
+        TouchReleaseAtlas();
+        if (touch_pipe_) vkDestroyPipeline(device_, touch_pipe_, nullptr);
+        if (touch_rp_) vkDestroyRenderPass(device_, touch_rp_, nullptr);
+        if (touch_layout_) vkDestroyPipelineLayout(device_, touch_layout_, nullptr);
+        if (touch_pool_) vkDestroyDescriptorPool(device_, touch_pool_, nullptr);
+        if (touch_set_layout_) vkDestroyDescriptorSetLayout(device_, touch_set_layout_, nullptr);
+        if (touch_sampler_) vkDestroySampler(device_, touch_sampler_, nullptr);
+        for (VkShaderModule m : {touch_vs_, touch_fs_})
+            if (m) vkDestroyShaderModule(device_, m, nullptr);
+        touch_pipe_ = VK_NULL_HANDLE;
+        touch_rp_ = VK_NULL_HANDLE;
+        touch_layout_ = VK_NULL_HANDLE;
+        touch_pool_ = VK_NULL_HANDLE;
+        touch_set_layout_ = VK_NULL_HANDLE;
+        touch_sampler_ = VK_NULL_HANDLE;
+        touch_vs_ = touch_fs_ = VK_NULL_HANDLE;
+        touch_set_ = VK_NULL_HANDLE;
+        touch_ready_ = false;
+    }
+    // The fixed objects (once), and the render pass and pipeline for the swapchain's format (again if it changes).
+    bool TouchInit() {
+        if (touch_failed_) return false;
+        if (!touch_ready_) {
+#ifdef DSR_HAVE_FSR1
+            auto module = [&](const void* code, size_t bytes, VkShaderModule* out) {
+                VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                ci.codeSize = bytes;
+                ci.pCode = reinterpret_cast<const uint32_t*>(code);
+                return vkCreateShaderModule(device_, &ci, nullptr, out) == VK_SUCCESS;
+            };
+            if (!module(kTouchVertSpv, sizeof kTouchVertSpv, &touch_vs_) ||
+                !module(kTouchFragSpv, sizeof kTouchFragSpv, &touch_fs_)) {
+                TouchFail("a shader module could not be made");
+                return false;
+            }
+#else
+            TouchFail("its shaders are not in this build (no glslc)");
+            return false;
+#endif
+            VkDescriptorSetLayoutBinding bind{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                              VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            li.bindingCount = 1;
+            li.pBindings = &bind;
+            VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 48};
+            VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            pl.setLayoutCount = 1;
+            pl.pSetLayouts = &touch_set_layout_;
+            pl.pushConstantRangeCount = 1;
+            pl.pPushConstantRanges = &pr;
+            VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+            VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            dp.maxSets = 1;
+            dp.poolSizeCount = 1;
+            dp.pPoolSizes = &ps;
+            VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+            sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+            if (vkCreateDescriptorSetLayout(device_, &li, nullptr, &touch_set_layout_) != VK_SUCCESS ||
+                vkCreatePipelineLayout(device_, &pl, nullptr, &touch_layout_) != VK_SUCCESS ||
+                vkCreateDescriptorPool(device_, &dp, nullptr, &touch_pool_) != VK_SUCCESS ||
+                vkCreateSampler(device_, &sci, nullptr, &touch_sampler_) != VK_SUCCESS) {
+                TouchFail("its pipeline layout could not be made");
+                return false;
+            }
+            VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            dai.descriptorPool = touch_pool_;
+            dai.descriptorSetCount = 1;
+            dai.pSetLayouts = &touch_set_layout_;
+            if (vkAllocateDescriptorSets(device_, &dai, &touch_set_) != VK_SUCCESS) {
+                TouchFail("no descriptor set");
+                return false;
+            }
+            touch_ready_ = true;
+        }
+        if (touch_pipe_ && touch_fmt_ == sc_format_) return true;
+        if (touch_pipe_) vkDestroyPipeline(device_, touch_pipe_, nullptr);
+        if (touch_rp_) vkDestroyRenderPass(device_, touch_rp_, nullptr);
+        touch_pipe_ = VK_NULL_HANDLE;
+        touch_rp_ = VK_NULL_HANDLE;
+        touch_fmt_ = sc_format_;
+        // Loads the frame, leaves the image ready to present.
+        VkAttachmentDescription att{};
+        att.format = sc_format_;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &ref;
+        VkRenderPassCreateInfo rci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        rci.attachmentCount = 1;
+        rci.pAttachments = &att;
+        rci.subpassCount = 1;
+        rci.pSubpasses = &sub;
+        if (vkCreateRenderPass(device_, &rci, nullptr, &touch_rp_) != VK_SUCCESS) {
+            TouchFail("its render pass could not be made");
+            return false;
+        }
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = touch_vs_;
+        stages[0].pName = "main";
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = touch_fs_;
+        stages[1].pName = "main";
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState blend{};
+        blend.blendEnable = VK_TRUE;
+        blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;  // premultiplied
+        blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend.colorBlendOp = VK_BLEND_OP_ADD;
+        blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend.alphaBlendOp = VK_BLEND_OP_ADD;
+        blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
+                               VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = 1;
+        cb.pAttachments = &blend;
+        const VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dy.dynamicStateCount = 2;
+        dy.pDynamicStates = dyn;
+        VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        ci.stageCount = 2;
+        ci.pStages = stages;
+        ci.pVertexInputState = &vi;
+        ci.pInputAssemblyState = &ia;
+        ci.pViewportState = &vp;
+        ci.pRasterizationState = &rs;
+        ci.pMultisampleState = &ms;
+        ci.pColorBlendState = &cb;
+        ci.pDynamicState = &dy;
+        ci.layout = touch_layout_;
+        ci.renderPass = touch_rp_;
+        if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &ci, nullptr, &touch_pipe_) != VK_SUCCESS) {
+            touch_pipe_ = VK_NULL_HANDLE;
+            TouchFail("its pipeline could not be made");
+            return false;
+        }
+        LOGI(kTag, "touch controls drawn on the GPU (swapchain format %d)", int(sc_format_));
+        dsr::platform::SetTouchGpuState(1);
+        return true;
+    }
+    // Recorder: a new atlas into a new image (the old one freed once the GPU is idle: changes are rare, a layout
+    // edit or a new skin). The copy goes into this frame's command buffer, before the controls are drawn.
+    bool TouchUpload(int w, int h) {
+        if (w <= 0 || h <= 0 || touch_atlas_.size() < size_t(w) * size_t(h) * 4) return false;
+        if (w > int(props_.limits.maxImageDimension2D) || h > int(props_.limits.maxImageDimension2D)) {
+            TouchFail("its atlas is too large");
+            return false;
+        }
+        if (touch_img_ || touch_stage_) {
+            vkQueueWaitIdle(queue_);  // earlier frames may still sample the old atlas
+            TouchReleaseAtlas();
+        }
+        const VkDeviceSize bytes = VkDeviceSize(w) * VkDeviceSize(h) * 4;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = bytes;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        if (vkCreateBuffer(device_, &bci, nullptr, &touch_stage_) != VK_SUCCESS) return false;
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(device_, touch_stage_, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex =
+            FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        void* ptr = nullptr;
+        if (vkAllocateMemory(device_, &ai, nullptr, &touch_stage_mem_) != VK_SUCCESS ||
+            vkBindBufferMemory(device_, touch_stage_, touch_stage_mem_, 0) != VK_SUCCESS ||
+            vkMapMemory(device_, touch_stage_mem_, 0, bytes, 0, &ptr) != VK_SUCCESS) {
+            TouchReleaseAtlas();
+            return false;
+        }
+        memcpy(ptr, touch_atlas_.data(), size_t(bytes));
+        vkUnmapMemory(device_, touch_stage_mem_);
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ici.extent = {uint32_t(w), uint32_t(h), 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(device_, &ici, nullptr, &touch_img_) != VK_SUCCESS) {
+            TouchReleaseAtlas();
+            return false;
+        }
+        vkGetImageMemoryRequirements(device_, touch_img_, &req);
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = touch_img_;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkAllocateMemory(device_, &ai, nullptr, &touch_mem_) != VK_SUCCESS ||
+            vkBindImageMemory(device_, touch_img_, touch_mem_, 0) != VK_SUCCESS ||
+            vkCreateImageView(device_, &vci, nullptr, &touch_view_) != VK_SUCCESS) {
+            TouchReleaseAtlas();
+            return false;
+        }
+        CmdImageBarrier(cmd_, touch_img_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {uint32_t(w), uint32_t(h), 1};
+        vkCmdCopyBufferToImage(cmd_, touch_stage_, touch_img_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        CmdImageBarrier(cmd_, touch_img_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        VkDescriptorImageInfo ii{touch_sampler_, touch_view_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wr.dstSet = touch_set_;
+        wr.descriptorCount = 1;
+        wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wr.pImageInfo = &ii;
+        vkUpdateDescriptorSets(device_, 1, &wr, 0, nullptr);
+        touch_aw_ = w;
+        touch_ah_ = h;
+        static int logged = 0;
+        if (logged++ < 5) LOGI(kTag, "touch controls: atlas %dx%d uploaded", w, h);
+        return true;
+    }
+    // Recorder (PresentSlot): draws the controls onto swapchain image `idx`, now in `layout`. False when nothing was
+    // drawn (the caller makes the image ready to present itself).
+    bool TouchDraw(uint32_t idx, VkImage sc, VkImageLayout layout) {
+        if (!dsr::GetRuntime().config.touch_gpu || touch_failed_) return false;
+        int aw = 0, ah = 0, vw = 1, vh = 1;
+        const uint64_t ver =
+            dsr::platform::TakeTouchOverlay(touch_ver_, &touch_atlas_, &aw, &ah, &touch_quads_, &vw, &vh);
+        if (ver == 0) return false;  // Java has not sent its controls (yet)
+        if (!TouchInit()) return false;
+        if (ver != touch_ver_) {
+            touch_ver_ = ver;  // not retried if it fails (until the next atlas)
+            if (!TouchUpload(aw, ah)) LOGW(kTag, "touch controls: atlas %dx%d could not be uploaded", aw, ah);
+            touch_atlas_.clear();
+            touch_atlas_.shrink_to_fit();
+        }
+        const size_t n = touch_quads_.size() / 9;
+        if (!n || !touch_img_ || idx >= sc_images_.size()) return false;
+        if (touch_fbs_.size() != sc_images_.size()) {
+            TouchReleaseSwapchain();
+            touch_fbs_.assign(sc_images_.size(), VK_NULL_HANDLE);
+            touch_sc_views_.assign(sc_images_.size(), VK_NULL_HANDLE);
+        }
+        if (!touch_fbs_[idx]) {
+            VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vci.image = sc;
+            vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = sc_format_;
+            vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(device_, &vci, nullptr, &touch_sc_views_[idx]) != VK_SUCCESS) return false;
+            VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            fi.renderPass = touch_rp_;
+            fi.attachmentCount = 1;
+            fi.pAttachments = &touch_sc_views_[idx];
+            fi.width = sc_extent_.width;
+            fi.height = sc_extent_.height;
+            fi.layers = 1;
+            if (vkCreateFramebuffer(device_, &fi, nullptr, &touch_fbs_[idx]) != VK_SUCCESS) return false;
+        }
+        CmdImageBarrier(cmd_, sc, layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        const VkRect2D area{{0, 0}, sc_extent_};
+        VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        bi.renderPass = touch_rp_;
+        bi.framebuffer = touch_fbs_[idx];
+        bi.renderArea = area;
+        vkCmdBeginRenderPass(cmd_, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, touch_pipe_);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, touch_layout_, 0, 1, &touch_set_, 0, nullptr);
+        const VkViewport vp{0.0f, 0.0f, float(sc_extent_.width), float(sc_extent_.height), 0.0f, 1.0f};
+        vkCmdSetViewport(cmd_, 0, 1, &vp);
+        vkCmdSetScissor(cmd_, 0, 1, &area);
+        const float sx = 2.0f / float(vw), sy = 2.0f / float(vh);
+        const float su = 1.0f / float(std::max(1, touch_aw_)), sv = 1.0f / float(std::max(1, touch_ah_));
+        for (size_t i = 0; i < n; i++) {
+            const float* q = &touch_quads_[i * 9];
+            if (q[8] <= 0.0f) continue;
+            const float push[12] = {q[0] * sx - 1.0f, q[1] * sy - 1.0f, q[2] * sx - 1.0f, q[3] * sy - 1.0f,
+                                    q[4] * su,        q[5] * sv,        q[6] * su,        q[7] * sv,
+                                    std::min(1.0f, q[8]), 0.0f, 0.0f, 0.0f};
+            vkCmdPushConstants(cmd_, touch_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                               sizeof(push), push);
+            vkCmdDraw(cmd_, 4, 1, 0, 0);
+        }
+        vkCmdEndRenderPass(cmd_);
+        InvalidateBoundState();
+        return true;
+    }
+
     // ---- post-processing of the enlarged 3D picture: FXAA 3.11 and FSR 1 (from pull request #47 by fernanfez00) ---
     // When the 3D picture is enlarged into a sharp image (SharpEnlarge), FXAA (settings fxaa: 1 fast, 2 quality) runs
     // on it at the render size first, and FSR 1 (settings fsr: EASU edge-adaptive upscaling, then RCAS sharpening)

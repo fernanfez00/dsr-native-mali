@@ -6,6 +6,8 @@
 #include <condition_variable>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -29,8 +31,10 @@ std::atomic<CreateUserFileFn> g_create{nullptr};
 namespace {
 #if defined(__ANDROID__)
 struct FastCores {
-    cpu_set_t set;
-    int count = 0;
+    cpu_set_t set;       // fast cores in use
+    cpu_set_t slow;      // the slowest kind
+    cpu_set_t left_out;  // fast cores fast_core_limit leaves unused
+    int count = 0, slow_count = 0, left_out_count = 0;
     std::string list;
 };
 const FastCores& GetFastCores() {
@@ -49,13 +53,39 @@ const FastCores& GetFastCores() {
             if (khz[cpu] > highest) highest = khz[cpu];
         }
         CPU_ZERO(&fc.set);
+        CPU_ZERO(&fc.slow);
+        CPU_ZERO(&fc.left_out);
         if (!lowest || lowest == highest) return;  // one kind of core: nothing to avoid
         for (int cpu = 0; cpu < 32; cpu++)
             if (khz[cpu] > lowest) {
                 CPU_SET(cpu, &fc.set);
                 fc.list += " " + std::to_string(cpu);
                 fc.count++;
+            } else if (khz[cpu] > 0) {
+                CPU_SET(cpu, &fc.slow);
+                fc.slow_count++;
             }
+        // fast_core_limit: the slowest of the fast cores are left out (unused) until `limit` remain.
+        const int limit = dsr::GetRuntime().config.fast_core_limit;
+        if (limit > 0 && fc.count > limit) {
+            while (fc.count > limit) {
+                int drop = -1;
+                for (int cpu = 0; cpu < 32; cpu++)
+                    if (CPU_ISSET(cpu, &fc.set) && (drop < 0 || khz[cpu] <= khz[drop])) drop = cpu;
+                CPU_CLR(drop, &fc.set);
+                CPU_SET(drop, &fc.left_out);
+                fc.left_out_count++;
+                fc.count--;
+            }
+            fc.list.clear();
+            for (int cpu = 0; cpu < 32; cpu++)
+                if (CPU_ISSET(cpu, &fc.set)) fc.list += " " + std::to_string(cpu);
+            std::string out;
+            for (int cpu = 0; cpu < 32; cpu++)
+                if (CPU_ISSET(cpu, &fc.left_out)) out += " " + std::to_string(cpu);
+            LOGI("platform", "fast_core_limit %d: fast cores%s used, CPUs%s left out (acting like a phone with %d fast "
+                 "cores)", limit, fc.list.c_str(), out.c_str(), limit);
+        }
     });
     return fc;
 }
@@ -249,7 +279,9 @@ int SetAllCores() {
     cpu_set_t all;
     CPU_ZERO(&all);
     const long n = sysconf(_SC_NPROCESSORS_CONF);
-    for (long c = 0; c < n && c < CPU_SETSIZE; c++) CPU_SET(c, &all);
+    const FastCores& fc = GetFastCores();
+    for (long c = 0; c < n && c < CPU_SETSIZE; c++)
+        if (!CPU_ISSET(c, &fc.left_out)) CPU_SET(c, &all);
     return sched_setaffinity(0, sizeof(all), &all);
 }
 #endif
@@ -260,6 +292,102 @@ void UseAllCores() {
     SetAllCores();  // best effort
 #endif
 }
+
+void ApplyCoreLimit() {
+#if defined(__ANDROID__)
+    if (GetFastCores().left_out_count > 0) SetAllCores();
+#endif
+}
+
+int UsableCpus() {
+    const int hw = int(std::max(1u, std::thread::hardware_concurrency()));
+#if defined(__ANDROID__)
+    return std::max(1, hw - GetFastCores().left_out_count);
+#else
+    return hw;
+#endif
+}
+
+int FastCoreCount() {
+#if defined(__ANDROID__)
+    return GetFastCores().count;
+#else
+    return 0;
+#endif
+}
+
+int SlowCoreCount() {
+#if defined(__ANDROID__)
+    return GetFastCores().slow_count;
+#else
+    return 0;
+#endif
+}
+
+bool LightHelpers() {
+    static const bool light = [] {
+        const int mode = dsr::GetRuntime().config.cpu_scaling;
+        const int fast = FastCoreCount(), slow = SlowCoreCount();
+        const bool l = mode == 2 || (mode == 0 && fast > 0 && fast <= 4 && slow > 0);
+        LOGI("platform", "helper threads: %s (cpu_scaling %d; %d fast cores, %d efficiency cores, %d CPUs usable)",
+             l ? "light: fewer, on the efficiency cores" : "full", mode, fast, slow, UsableCpus());
+        return l;
+    }();
+    return light;
+}
+
+bool UseSlowCores() {
+#if defined(__ANDROID__)
+    const FastCores& fc = GetFastCores();
+    if (fc.slow_count <= 0) return false;
+    return sched_setaffinity(0, sizeof(fc.slow), &fc.slow) == 0;
+#else
+    return false;
+#endif
+}
+
+namespace {
+std::mutex g_touch_mutex;
+std::vector<uint8_t> g_touch_atlas;
+int g_touch_aw = 0, g_touch_ah = 0, g_touch_vw = 1, g_touch_vh = 1;
+uint64_t g_touch_ver = 0;
+std::vector<float> g_touch_quads;
+std::atomic<int> g_touch_state{0};
+}  // namespace
+void SetTouchAtlas(const uint8_t* rgba, int w, int h) {
+    if (!rgba || w <= 0 || h <= 0) return;
+    std::lock_guard<std::mutex> lk(g_touch_mutex);
+    g_touch_atlas.assign(rgba, rgba + size_t(w) * size_t(h) * 4);
+    g_touch_aw = w;
+    g_touch_ah = h;
+    g_touch_ver++;
+}
+void SetTouchQuads(const float* quads, int count, int view_w, int view_h) {
+    std::lock_guard<std::mutex> lk(g_touch_mutex);
+    g_touch_quads.assign(quads, quads + (quads && count > 0 ? size_t(count) * 9 : 0));
+    g_touch_vw = std::max(1, view_w);
+    g_touch_vh = std::max(1, view_h);
+}
+uint64_t TakeTouchOverlay(uint64_t have, std::vector<uint8_t>* atlas, int* aw, int* ah, std::vector<float>* quads,
+                          int* view_w, int* view_h) {
+    std::lock_guard<std::mutex> lk(g_touch_mutex);
+    if (have != g_touch_ver) {
+        *atlas = g_touch_atlas;
+        *aw = g_touch_aw;
+        *ah = g_touch_ah;
+    }
+    *quads = g_touch_quads;
+    *view_w = g_touch_vw;
+    *view_h = g_touch_vh;
+    return g_touch_ver;
+}
+void SetTouchGpuState(int state) {
+    if (g_touch_state.exchange(state) != state)
+        LOGI("platform", "touch controls: %s", state > 0 ? "drawn by the renderer (GPU)"
+                                               : state < 0 ? "drawn by Android (the renderer cannot draw them)"
+                                                           : "not known yet");
+}
+int TouchGpuState() { return dsr::GetRuntime().config.touch_gpu ? g_touch_state.load() : -1; }
 
 void ReleaseInheritedPin() {
 #if defined(__ANDROID__)

@@ -48,8 +48,9 @@ struct RuntimeConfig {
     // it is meant for (vk_backend.cpp, MailboxHold): no dropped or repeated frames, still no queue. 0 = plain mailbox.
     bool mailbox_pacing = true;
     // split_submit: a frame's command list goes to the GPU in up to three parts, at render pass ends, so the GPU starts
-    // drawing while the rest is still being translated (vk_backend.cpp, MaybeSplitSubmit); 0 = one submission.
-    bool split_submit = true;
+    // drawing while the rest is still being translated (vk_backend.cpp, MaybeSplitSubmit); 0 = one submission,
+    // 1 = always, 2 = automatic (default): only while the GPU waits for the CPU and submissions are cheap.
+    int split_submit = 2;
     // mailbox_margin: how long before its refresh a paced frame is finished, in ms (0 = half a refresh). The
     // compositor takes the newest frame for a refresh some time before it: frames should finish in the middle
     // between two such moments. 10 was the best of 4 / 8 / 10 / 12 / 14 on a Thor at 60 Hz (4 and 14 stuttered).
@@ -174,6 +175,14 @@ struct RuntimeConfig {
     // (floors, walls, roads) for some GPU time.
     int anisotropy = -1;
     bool fast_cores = true;  // keep the game's frame-critical threads off the efficiency cores
+    // cpu_scaling: how many helper threads (texture fill and conversion, geometry hashing) run beside the game's own.
+    // 0 = automatic: fewer, on the efficiency cores, on chips with 4 or fewer fast cores; 1 = full; 2 = light.
+    int cpu_scaling = 0;
+    // fast_core_limit (experimental): use only this many of the fast cores (the fastest ones), and none of the others
+    // left out, to act like a phone with fewer fast cores (0 = all).
+    int fast_core_limit = 0;
+    // touch_gpu: the touch controls are drawn by the game's GPU driver onto each frame (0 = drawn by Android on the CPU).
+    bool touch_gpu = true;
     bool record_thread = true;  // record Vulkan commands on a second thread (draw preparation stays on the render thread)
     bool pin_render_thread = false;  // keep the render thread on the fastest CPU core(s) (slower on 8 Gen 2: off)
     float exposure = 1.37f;       // scales the tone-mapping exposure (1.0 = as the game draws it)

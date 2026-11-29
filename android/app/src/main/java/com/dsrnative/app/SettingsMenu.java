@@ -550,6 +550,13 @@ public final class SettingsMenu {
         choice("tex_cache_mb", Strings.t("texc_t"), Strings.t("texc_n") + " " + Strings.t("changes_next"),
                 new String[] {"512", "1024", "256", "0"},
                 new String[] {"512 MB", "1024 MB", "256 MB", Strings.t("off")}, "512");
+        choice("split_submit", Strings.t("split_t"), Strings.t("split_n") + " " + Strings.t("changes_next"),
+                new String[] {"2", "1", "0"}, new String[] {Strings.t("fps_auto"), Strings.t("on"), Strings.t("off")}, "2");
+        choice("cpu_scaling", Strings.t("cpuscale_t"), Strings.t("cpuscale_n") + " " + Strings.t("changes_next"),
+                new String[] {"0", "1", "2"},
+                new String[] {Strings.t("fps_auto"), Strings.t("cpuscale_full"), Strings.t("cpuscale_light")}, "0");
+        choice("fast_core_limit", Strings.t("corelimit_t"), Strings.t("corelimit_n") + " " + Strings.t("changes_next"),
+                new String[] {"0", "4", "3", "2"}, new String[] {Strings.t("off"), "4", "3", "2"}, "0");
         // Mali fixes: settings for GPUs such as Mali (no BC textures, tile-based), folded away by default.
         final int maliFirst = mBody.getChildCount() + 1;  // after the group's header row
         TextView maliHeader = subsection(Strings.t("sec_mali"));
@@ -879,6 +886,8 @@ public final class SettingsMenu {
     private void buildTouchTab() {
         section(Strings.t("sec_touch"));
         toggle("touch_controls", Strings.t("touch_t"), Strings.t("changes_now") + " " + Strings.t("tip_swipe"), "1",
+                "0", "1");
+        toggle("touch_gpu", Strings.t("touchgpu_t"), Strings.t("touchgpu_n") + " " + Strings.t("changes_next"), "1",
                 "0", "1");
         List<String> folders = TouchControls.folderSkins(sSettingsPath);
         String[] skinValues = new String[2 + folders.size()], skinLabels = new String[2 + folders.size()];
@@ -1562,7 +1571,7 @@ public final class SettingsMenu {
         } else if (key.equals("touch_camera_mode")) {
             TouchControls.sSwipe = "swipe".equals(value);
             now = true;
-        } else if (key.startsWith("touch_") && !key.equals("touch_camera_invert")) {
+        } else if (key.startsWith("touch_") && !key.equals("touch_camera_invert") && !key.equals("touch_gpu")) {
             boolean on = !"0".equals(mValues.get("touch_controls"));
             TouchControls.applySettings(mA, on, parse(mValues.get("touch_opacity"), 0.7f),
                     parse(mValues.get("touch_camera_speed"), 1.0f));

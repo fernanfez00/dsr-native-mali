@@ -243,6 +243,16 @@ final class Strings {
                 "가벼운 효과, 낮은 해상도의 그림자, 75% 렌더링 배율을 사용합니다 (위 슬라이더는 계속 조절할 수 있습니다).",
                 "更轻的特效、更低分辨率的阴影和 75% 的渲染比例（上方滑块仍可调节）。",
                 "更輕的特效、更低解析度的陰影和 75% 的繪製比例（上方滑桿仍可調整）。");
+        put("touchgpu_t", "Draw with the game's GPU driver");
+        put("touchgpu_n", "The touch controls are drawn onto each frame by the game's renderer instead of by Android on the CPU (lighter on the CPU). Turn off if they look wrong or go missing.");
+        put("split_t", "Split frames for the GPU");
+        put("split_n", "Sends each frame to the GPU in parts so it can start sooner. Auto turns it off while the GPU is busy all the time (it would only cost time) or the driver is slow to take work.");
+        put("cpuscale_t", "Helper threads");
+        put("cpuscale_n", "How many extra threads fill textures and prepare geometry. Auto: fewer, on the efficiency cores, on phones with 4 or fewer fast cores (less heat, the game keeps its cores); all of them on others.");
+        put("cpuscale_full", "Full");
+        put("cpuscale_light", "Light");
+        put("corelimit_t", "Fast core limit (experimental)");
+        put("corelimit_n", "Uses only this many of the fast CPU cores, to act like a phone with fewer of them (testing). Off uses them all.");
         put("sec_gpu", "GPU options (experimental)", "Options GPU (expérimental)", "GPU-Optionen (experimentell)",
                 "Opzioni GPU (sperimentale)", "Opciones de GPU (experimental)", "Opções de GPU (experimental)",
                 "Параметры GPU (эксперимент.)", "GPU オプション (実験的)", "GPU 옵션 (실험적)", "GPU 选项（实验性）",
