@@ -9979,7 +9979,11 @@ private:
 
     void ReportDraws() {
         auto now = std::chrono::steady_clock::now();
-        if (now - last_report_ < std::chrono::seconds(10)) return;
+        // Live control "stats": the report now (its counters cover the time since the last one)
+        const bool forced = dsr::platform::ReportNowFlag().exchange(false);
+        if (!forced && now - last_report_ < std::chrono::seconds(10)) return;
+        if (forced)
+            LOGI(kTag, "ctl: report now (counters of the last %.1f s)", std::chrono::duration<double>(now - last_report_).count());
         last_report_ = now;
         Drain();  // the recorder's counters below
         if (rec_started_) {

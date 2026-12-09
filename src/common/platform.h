@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -67,6 +68,12 @@ uint64_t TakeTouchOverlay(uint64_t have, std::vector<uint8_t>* atlas, int* aw, i
 // Frame-time graph (FPS counter: detailed). Series 0: the game's frames (present to present); series 1: when frames
 // reached the screen (VK_GOOGLE_display_timing, where the driver has it). Up to 512 kept per series.
 void FrameGraphAdd(int series, float ms);
+// Live control (settings: the ctl.txt file, android_main.cpp LiveControlThread): "stats" asks the renderer for its report now, not at the next 10 s mark
+// (vk_backend.cpp ReportDraws takes the request). Header-only: the same flag for every file and platform
+inline std::atomic<bool>& ReportNowFlag() {
+    static std::atomic<bool> f{false};
+    return f;
+}
 // The newest `max` (at most), oldest first; returns how many. Marks the graph as watched (FrameGraphWatched).
 int FrameGraphCopy(int series, float* out, int max);
 bool FrameGraphWatched();  // copied in the last 2 s

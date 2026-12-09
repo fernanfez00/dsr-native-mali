@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <iterator>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cstring>
 #include <vector>
@@ -1387,8 +1388,7 @@ std::string JString(JNIEnv* env, jstring js) {
 
 // A setting changed in the menu (already saved to settings.txt by the menu): applied now if it can be, else at the
 // next start. Returns whether it took effect now.
-jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
-    const std::string key = JString(env, jkey), value = JString(env, jvalue);
+bool ApplyLiveSetting(const std::string& key, const std::string& value) {
     dsr::RuntimeConfig& c = dsr::GetRuntime().config;
     bool now = false;
     if (key == "fps") {
@@ -1455,9 +1455,148 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
             c.exposure = e;
             now = true;
         }
+    } else if (key == "skip_prepass") {  // the performance settings below are read where they are used: live control (ctl.txt) changes them too
+        c.skip_prepass = std::clamp(atoi(value.c_str()), 0, 2);
+        now = true;
+    } else if (key == "skip_hidden") {  // (the occlusion pools exist only when it was on at the start: otherwise nothing is left out)
+        c.skip_hidden = std::clamp(atoi(value.c_str()), 0, 2);
+        now = true;
+    } else if (key == "async_pipelines") {
+        c.async_pipelines = atoi(value.c_str()) != 0;
+        now = true;
+    } else if (key == "split_submit") {
+        c.split_submit = std::clamp(atoi(value.c_str()), 0, 2);
+        now = true;
+    } else if (key == "mailbox_margin") {
+        c.mailbox_margin_ms = std::clamp(atof(value.c_str()), 0.0, 30.0);
+        now = true;
+    } else if (key == "gamma") {
+        const float g = float(atof(value.c_str()));
+        if (g >= 0.5f && g <= 3.0f) {
+            c.gamma = g;
+            now = true;
+        }
     }
+    return now;
+}
+
+jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
+    const std::string key = JString(env, jkey), value = JString(env, jvalue);
+    const bool now = ApplyLiveSetting(key, value);
     LOGI(kTag, "settings menu: %s = %s (%s)", key.c_str(), value.c_str(), now ? "applied now" : "at the next start");
     return now ? JNI_TRUE : JNI_FALSE;
+}
+
+// ---- Live control (ported from peanuts-native's DM_CTL: android/TESTING.md "Live control") ---------------------------------
+// Commands are lines appended to <app folder>/ctl.txt (Download/DSRNative/ctl.txt), read every 100 ms; the file is taken (renamed and deleted),
+// so lines written later are read next time. Every answer is a log line starting "ctl:".
+//   set <key> <value>   (or "<key> = <value>")  a setting, applied now when it can be (fps, skip_hidden, skip_prepass, async_pipelines, split_submit,
+//                       mailbox_margin, gamma, exposure, the HUD and touch ones): not written to settings.txt, so it lasts until the next start
+//   save <key> <value>  the same, and written to settings.txt
+//   stats               now: the frame times of the last 512 frames (the game's and on screen), the live settings, and the renderer's report (pipelines,
+//                       shaders, draws by phase, pacing) with the counters of the time since the last one
+//   settings            the live settings only
+//   help                the commands
+void CtlSettings() {
+    const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+    LOGI(kTag, "ctl: settings: fps %s (cap %d, min %d), skip_hidden %d, skip_prepass %d, async_pipelines %d, split_submit %d, mailbox_margin %.1f, gamma %.2f, exposure %.2f",
+         c.dynamic_fps ? "auto" : c.unlocked_fps ? "unlocked" : "fixed", c.target_fps, c.min_fps, c.skip_hidden, c.skip_prepass, int(c.async_pipelines),
+         c.split_submit, c.mailbox_margin_ms, c.gamma, c.exposure);
+}
+
+void CtlFrameStats() {
+    static const char* const kName[2] = {"game frames", "frames on screen"};
+    for (int series = 0; series < 2; series++) {
+        float buf[512];
+        const int n = dsr::platform::FrameGraphCopy(series, buf, 512);
+        if (n < 10) {
+            LOGI(kTag, "ctl: %s: only %d frames so far", kName[series], n);
+            continue;
+        }
+        std::vector<float> v(buf, buf + n);
+        double sum = 0;
+        int over33 = 0, over50 = 0;
+        for (float x : v) {
+            sum += x;
+            over33 += x > 33.4f;
+            over50 += x > 50.0f;
+        }
+        std::sort(v.begin(), v.end());
+        auto pct = [&](double p) { return v[std::min<size_t>(v.size() - 1, size_t(p * double(v.size())))]; };
+        const double avg = sum / n;
+        LOGI(kTag, "ctl: %s, last %d: %.1f fps (average %.1f ms), p50 %.1f, p95 %.1f, p99 %.1f, worst %.1f ms; %d over 33.4 ms, %d over 50 ms",
+             kName[series], n, avg > 0 ? 1000.0 / avg : 0.0, avg, pct(0.50), pct(0.95), pct(0.99), double(v.back()), over33, over50);
+    }
+}
+
+void CtlLine(std::string line) {
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+    size_t b = 0;
+    while (b < line.size() && (line[b] == ' ' || line[b] == '\t')) b++;
+    line.erase(0, b);
+    if (line.empty() || line[0] == '#') return;
+    const size_t sp = line.find_first_of(" \t=");
+    std::string cmd = line.substr(0, sp), rest = sp == std::string::npos ? "" : line.substr(sp);
+    for (char& ch : cmd) ch = char(tolower((unsigned char)ch));
+    if (cmd == "stats") {
+        CtlSettings();
+        CtlFrameStats();
+        dsr::platform::ReportNowFlag().store(true);  // the renderer's report comes with its next frame
+        return;
+    }
+    if (cmd == "settings") {
+        CtlSettings();
+        return;
+    }
+    if (cmd == "help") {
+        LOGI(kTag, "ctl: commands: set <key> <value> | save <key> <value> | <key> = <value> | stats | settings | help");
+        return;
+    }
+    bool save = cmd == "save";
+    std::string kv = (cmd == "set" || save) ? rest : line;
+    std::replace(kv.begin(), kv.end(), '=', ' ');
+    char key[64] = "", value[512] = "";
+    if (sscanf(kv.c_str(), " %63[A-Za-z_0-9] %511[^\n]", key, value) < 1) {
+        LOGW(kTag, "ctl: not understood: %s", line.c_str());
+        return;
+    }
+    std::string val = value;
+    while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
+    const bool now = ApplyLiveSetting(key, val);
+    LOGI(kTag, "ctl: %s = %s (%s)", key, val.c_str(), now ? "applied now" : "not a live setting: it takes effect at the next start (save keeps it)");
+    if (save) LOGI(kTag, "ctl: %s", g_settings_file.empty() ? "no settings file yet" : SaveSetting(g_settings_file, key, val) ? "saved to settings.txt" : "could not save");
+}
+
+void LiveControlThread(std::string path) {
+    const std::string busy = path + ".busy";
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        struct stat sb;
+        if (stat(path.c_str(), &sb) != 0 || sb.st_size <= 0) continue;
+        if (rename(path.c_str(), busy.c_str()) != 0) continue;  // (the writer's next lines make a new file)
+        std::string text;
+        if (FILE* f = fopen(busy.c_str(), "r")) {
+            char buf[1024];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof buf, f)) > 0 && text.size() < (1u << 16)) text.append(buf, n);
+            fclose(f);
+        }
+        unlink(busy.c_str());
+        size_t at = 0;
+        while (at < text.size()) {
+            size_t e = text.find('\n', at);
+            if (e == std::string::npos) e = text.size();
+            CtlLine(text.substr(at, e - at));
+            at = e + 1;
+        }
+    }
+}
+
+void StartLiveControl(const std::string& path) {
+    static std::atomic<bool> started{false};
+    if (started.exchange(true)) return;
+    std::thread(LiveControlThread, path).detach();
+    LOGI(kTag, "live control: append commands (set key value, stats, settings, help) to %s; answers are log lines starting \"ctl:\"", path.c_str());
 }
 
 // The menu opened or closed: the game is held while it shows, and buttons held when it opened are let go (their
@@ -1811,6 +1950,7 @@ void StartGame(android_app* app) {
         g_assets = app->activity->assetManager;
         ApplyButtonIcons();
         g_settings_file = st.base + "/settings.txt";
+        StartLiveControl(st.base + "/ctl.txt");
         dsr::platform::SetSaveSetting([](const char* key, const char* value) {
             return !g_settings_file.empty() && SaveSetting(g_settings_file, key, value);
         });
