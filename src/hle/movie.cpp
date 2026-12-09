@@ -19,6 +19,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -34,6 +36,7 @@
 
 #include "hle/nvn/backend.h"
 #include "common/log.h"
+#include "common/platform.h"
 #include "hle/fs.h"
 #include "hle/os/heap.h"
 #include "hle/os/os.h"
@@ -189,6 +192,13 @@ int ExSetDataSourcePath(void* self, const char* path) {
     e->fd = open(host.c_str(), O_RDONLY | O_CLOEXEC);
     if (e->fd < 0) {
         LOGW(kTag, "Extractor::SetDataSource: cannot open %s", host.c_str());
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) {
+            static char msg[200];
+            snprintf(msg, sizeof msg, "Game file missing: %s. Your game files are incomplete; copy them again.",
+                     path);
+            dsr::platform::ShowNotice(msg);
+        }
         return kFail;
     }
 #if defined(__ANDROID__)
@@ -390,11 +400,6 @@ struct Decoder {
     int width = 0, height = 0, stride = 0, slice_height = 0, crop_left = 0, crop_top = 0;
     bool logged_convert = false;
     bool counted_playing = false;  // SetMoviePlaying(true) made for this (video) decoder
-    // Diagnostics (movie stutter): when the game took its first video frames, against their timestamps.
-    std::string take_trace;
-    int takes_traced = 0;
-    std::chrono::steady_clock::time_point take_t0;
-    int64_t take_pts0 = 0;
     std::chrono::steady_clock::time_point last_report = std::chrono::steady_clock::now();
 #if defined(__ANDROID__)
     AMediaCodec* codec = nullptr;
@@ -812,7 +817,13 @@ int DecGetOutputBuffer(void* self, int index, void* buffer) {
             ct = d->crop_top;
         }
         const size_t pitch = size_t(w) * 4;
-        const size_t need_src = size_t(o.offset) + size_t(stride) * size_t(slice) * 3 / 2;
+        // The bytes the conversion reads (ConvertNv12Rows): up to the end of the last row it uses in each plane.
+        // Not stride * slice * 3/2: some decoders (Exynos, Galaxy A56: issue #113, 128 bytes short) leave out the
+        // padding after the last chroma row, and the whole video was copied raw (black) instead of converted.
+        const size_t last_y = size_t(h - 1 + ct) * size_t(stride) + size_t(cl) + size_t(w);
+        const size_t last_uv = size_t(stride) * size_t(slice) + size_t((h - 1 + ct) / 2) * size_t(stride) +
+                               size_t(cl & ~1) + size_t((w + 1) & ~1);
+        const size_t need_src = size_t(o.offset) + std::max(last_y, last_uv);
         if (size_t(cap) < need_src) {
             if (!d->logged_convert) {
                 d->logged_convert = true;
@@ -843,20 +854,6 @@ int DecGetOutputBuffer(void* self, int index, void* buffer) {
                 pool.push_back(frame);
             }
             if (!frame) frame = std::make_shared<std::vector<uint8_t>>(pitch * size_t(h));
-        }
-        if (d->takes_traced < 150) {
-            const auto now = std::chrono::steady_clock::now();
-            if (d->takes_traced == 0) {
-                d->take_t0 = now;
-                d->take_pts0 = o.time_us;
-            }
-            char tb[32];
-            snprintf(tb, sizeof(tb), " %.0f/%.0f", std::chrono::duration<double, std::milli>(now - d->take_t0).count(),
-                     (o.time_us - d->take_pts0) / 1000.0);
-            d->take_trace += tb;
-            if (++d->takes_traced == 150)
-                LOGI(kTag, "video frames taken by the game (ms since the first / their timestamp, ms):%s",
-                     d->take_trace.c_str());
         }
         uint8_t* dst = direct ? gb.data : frame->data();
         const auto t0 = std::chrono::steady_clock::now();
@@ -962,33 +959,50 @@ HLE_FUNC(_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11Deco
     d->mode = mode;
     ImplOf<Decoder>(self) = d;
 }
-HLE_FUNC(_ZN5movie7DecoderD1Ev, void, movie_DecoderDtor, (void* self)) { DecDtor(self); }
+// A null decoder: the game's teardown of a movie that never opened (frpg_title.mp4 missing: Samsung A51 log, issue
+// #136) stops and deletes its audio decoder without checking it was made; Switch never gets there (the file is
+// always present). Ignored instead of a crash.
+HLE_FUNC(_ZN5movie7DecoderD1Ev, void, movie_DecoderDtor, (void* self)) {
+    if (self) DecDtor(self);
+}
 HLE_FUNC(_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE, int, movie_DecoderConfigure, (void* s, void* m)) {
+    if (!s) return kFail;
     return DecConfigure(s, m);
 }
 HLE_FUNC(_ZN5movie7Decoder20RegisterClientEventsEPNS_13DecoderEventsE, int, movie_DecoderRegister, (void* s, void* e)) {
+    if (!s) return kFail;
     return DecRegisterClientEvents(s, e);
 }
-HLE_FUNC(_ZN5movie7Decoder5StartEv, int, movie_DecoderStart, (void* s)) { return DecStart(s); }
-HLE_FUNC(_ZN5movie7Decoder4StopEv, int, movie_DecoderStop, (void* s)) { return DecStop(s); }
+HLE_FUNC(_ZN5movie7Decoder5StartEv, int, movie_DecoderStart, (void* s)) {
+    if (!s) return kFail;
+    return DecStart(s); }
+HLE_FUNC(_ZN5movie7Decoder4StopEv, int, movie_DecoderStop, (void* s)) {
+    if (!s) return kFail;
+    return DecStop(s); }
 HLE_FUNC(_ZN5movie7Decoder23AcquireInputBufferIndexEPiS1_, int, movie_DecoderAcqIn, (void* s, int* a, int* b)) {
+    if (!s) return kFail;
     return DecAcquireInputBufferIndex(s, a, b);
 }
 HLE_FUNC(_ZN5movie7Decoder14GetInputBufferEiPNS_6BufferE, int, movie_DecoderGetIn, (void* s, int i, void* b)) {
+    if (!s) return kFail;
     return DecGetInputBuffer(s, i, b);
 }
 HLE_FUNC(_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj, int, movie_DecoderSend,
          (void* s, int i, int o, int n, int64_t t, uint32_t f)) {
+    if (!s) return kFail;
     return DecSendInputBufferForDecode(s, i, o, n, t, f);
 }
 HLE_FUNC(_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_, int, movie_DecoderAcqOut,
          (void* s, int* i, int64_t* t, uint32_t* f, int* c)) {
+    if (!s) return kFail;
     return DecAcquireOutputBufferIndex(s, i, t, f, c);
 }
 HLE_FUNC(_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferE, int, movie_DecoderGetOut, (void* s, int i, void* b)) {
+    if (!s) return kFail;
     return DecGetOutputBuffer(s, i, b);
 }
 HLE_FUNC(_ZN5movie7Decoder24ReleaseOutputBufferIndexEi, int, movie_DecoderRelease, (void* s, int i)) {
+    if (!s) return kFail;
     return DecReleaseOutputBufferIndex(s, i);
 }
 

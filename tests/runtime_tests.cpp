@@ -20,14 +20,17 @@
 #include "hle/nvn/state.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/shader/translator.h"
+#include "hle/nvn/shader/shader_disk_cache.h"
 #include "hle/registry.h"
 #include "hle/os/os.h"
 #include "loader/dynamic_thunks.h"
 #include "loader/nso.h"
 #include "loader/sha256.h"
+#include "runtime/mods.h"
 
 static int g_failures = 0;
 #include "hle/nvn/astc_encode.h"
+#include "hle/nvn/flat_map.h"
 #include "hle/nvn/etc_encode.h"
 #include "hle/nvn/parallel.h"
 #include "hle/nvn/bc_decode.h"
@@ -483,6 +486,21 @@ static void TestShaderTranslator() {
     CHECK(f.ok && f.info.texture_dim[0] == TexDim::D2 && f.info.cbuf_mask == 0);  // the handle needs no buffer
     CHECK(f.ok && f.info.input_mask == 0x3);
 
+    // The same shader filtering slot 0 itself (a format the GPU cannot filter): four point samples of level 0,
+    // blended, with the image size queried.
+    TranslateOptions mf;
+    mf.manual_filter_mask = 1;
+    TranslateResult m = Translate(fs.data(), fs.size(), mf);
+    if (!m.ok) fprintf(stderr, "  fragment, filtered in the shader: %s\n", m.error.c_str());
+    CHECK(m.ok && m.info.texture_mask == 0x1 && m.spirv.size() > f.spirv.size());
+    auto count_op = [](const std::vector<uint32_t>& w, uint32_t op) {
+        int n = 0;
+        for (size_t i = 5; i < w.size() && (w[i] >> 16); i += w[i] >> 16) n += (w[i] & 0xffff) == op;
+        return n;
+    };
+    CHECK(m.ok && count_op(m.spirv, 88 /* OpImageSampleExplicitLod */) == 4 && count_op(m.spirv, 103 /* QuerySizeLod */) == 1);
+    CHECK(f.ok && count_op(f.spirv, 88) == 0);
+
     // A texture handle that does not come from the binding table is reported, not guessed.
     auto bad = MakeShader(5, 0xF, {Ipa(4, 0x80, 0, 255), TexB(0, 4, 4, 2, 0xF), kExit});
     CHECK(!Translate(bad.data(), bad.size(), TranslateOptions{}).ok);
@@ -611,6 +629,151 @@ static void TestAbi() {
 // BC -> ETC2 re-encoding (GPUs without BC): blocks decode back close to the source (spec decoder), cut-out alpha is
 // kept exactly in the punch-through format (no individual mode there), and the work pool runs every task once.
 // ASTC encoder tests from pull request #47 (fernanfez00).
+// BC1 rewritten as ASTC 4x4 (TranscodeBc1ToAstc4x4): four-colour blocks match the BC1 decode within the
+// thirds' rounding; three-colour blocks go through the encoder (cut-outs stay transparent with punch-through,
+// index 3 stays opaque black without).
+// FlatMap (hle/nvn/flat_map.h): growth spread over later inserts must lose nothing; Clear, Retain and replacing
+// an entry that still sits in the old storage too.
+static void TestFlatMap() {
+    using dsr::hle::nvn::FlatMap;
+    struct Big {
+        uint64_t a, b;
+        uint32_t c;
+        bool d = false;
+    };
+    FlatMap<Big> m(16);
+    const uint64_t N = 200000;
+    for (uint64_t k = 1; k <= N; k++) {
+        m.Insert(k * 7919, Big{k, k * 3, uint32_t(k), false});
+        if (k % 997 == 0) {  // a replace, often of an entry still in the old storage
+            m.Insert((k / 2) * 7919, Big{k / 2, 0, 1, true});
+        }
+    }
+    CHECK(m.size() == N);
+    bool ok = true;
+    for (uint64_t k = 1; k <= N; k++) {
+        const Big* b = m.Find(k * 7919);
+        ok = ok && b && b->a == k;
+    }
+    CHECK(ok);
+    CHECK(!m.Find(12345678901ull));
+    m.Retain([](const Big& b) { return b.a % 2 == 0; });
+    CHECK(m.size() == N / 2);
+    CHECK(m.Find(2 * 7919) && !m.Find(3 * 7919));
+    m.Clear();
+    CHECK(m.size() == 0 && !m.Find(2 * 7919));
+    m.Insert(5, Big{5, 0, 0, false});
+    CHECK(m.size() == 1 && m.Find(5) && m.Find(5)->a == 5);
+    FlatMap<std::pair<uint32_t, uint32_t>> p(8);  // not a plain value: the constructed storage
+    for (uint32_t k = 1; k <= 5000; k++) p.Insert(k, {k, k + 1});
+    bool ok2 = true;
+    for (uint32_t k = 1; k <= 5000; k++) ok2 = ok2 && p.Find(k) && p.Find(k)->second == k + 1;
+    CHECK(ok2 && p.size() == 5000);
+    FlatMap<Big> copy = m;  // a copy keeps the entries
+    CHECK(copy.size() == 1 && copy.Find(5));
+    p = decltype(p){};
+    CHECK(p.size() == 0);
+}
+
+static void TestBc1ToAstc() {
+    using namespace dsr::hle::nvn;
+    const int W = 37, H = 29, BXN = (W + 3) / 4, BYN = (H + 3) / 4, STRIDE = BXN + 2;  // padded source rows
+    uint32_t seed = 5;
+    auto rnd = [&] { return (seed = seed * 1103515245u + 12345u) >> 16; };
+    std::vector<uint8_t> bc(size_t(STRIDE) * BYN * 8);
+    for (int b = 0; b < STRIDE * BYN; b++) {
+        uint16_t c0 = uint16_t(rnd()), c1 = uint16_t(rnd());
+        if (b % 5 != 0 && c0 <= c1) std::swap(c0, c1), c0 = c0 == c1 ? uint16_t(c0 | 1) : c0, c1 = c0 == c1 ? 0 : c1;
+        if (b % 5 == 0 && c0 > c1) std::swap(c0, c1);  // every fifth block: three-colour mode
+        const uint32_t idx = rnd() | rnd() << 16;
+        uint8_t* p = &bc[size_t(b) * 8];
+        p[0] = uint8_t(c0), p[1] = uint8_t(c0 >> 8), p[2] = uint8_t(c1), p[3] = uint8_t(c1 >> 8);
+        memcpy(p + 4, &idx, 4);
+    }
+    for (int punch = 0; punch < 2; punch++) {
+        std::vector<uint8_t> out(size_t(BXN) * BYN * 16), ref(size_t(STRIDE) * 4 * size_t(BYN) * 4 * 4);
+        const size_t encoded = TranscodeBc1ToAstc4x4(out.data(), bc.data(), STRIDE, BXN, BYN, punch != 0);
+        CHECK(encoded > 0 && encoded < size_t(BXN) * BYN / 3);
+        BcDecode(BcKind::BC1, bc.data(), STRIDE, BYN, ref.data(), STRIDE * 4, BYN * 4);
+        int max4 = 0;
+        bool ok = true;
+        for (int by = 0; by < BYN; by++)
+            for (int bx = 0; bx < BXN; bx++) {
+                const uint8_t* s = &bc[(size_t(by) * STRIDE + bx) * 8];
+                const bool four = (s[0] | s[1] << 8) > (s[2] | s[3] << 8);
+                uint8_t d[16][4];
+                ok = ok && DecodeAstc4x4Block(&out[(size_t(by) * BXN + bx) * 16], d);
+                for (int t = 0; t < 16; t++) {
+                    const uint8_t* r = &ref[((size_t(by) * 4 + t / 4) * STRIDE * 4 + bx * 4 + t % 4) * 4];
+                    if (four) {
+                        for (int c = 0; c < 3; c++) max4 = std::max(max4, std::abs(int(d[t][c]) - int(r[c])));
+                        ok = ok && d[t][3] == 255;
+                    } else {
+                        const int ri = (s[4 + t / 4] >> (2 * (t % 4))) & 3;
+                        if (ri == 3) ok = ok && (punch ? d[t][3] < 64 : d[t][3] == 255);
+                    }
+                }
+            }
+        CHECK(ok);
+        CHECK(max4 <= 3);
+    }
+}
+
+static void TestBc3ToAstc() {
+    using namespace dsr::hle::nvn;
+    const int BXN = 9, BYN = 7, STRIDE = BXN + 1;
+    uint32_t seed = 9;
+    auto rnd = [&] { return (seed = seed * 1103515245u + 12345u) >> 16; };
+    std::vector<uint8_t> bc(size_t(STRIDE) * BYN * 16);
+    std::vector<int> kind(size_t(STRIDE) * BYN);  // 0: opaque, 1: one alpha level, 2: alpha varies
+    for (int b = 0; b < STRIDE * BYN; b++) {
+        uint8_t* p = &bc[size_t(b) * 16];
+        const int k = b % 3;
+        kind[size_t(b)] = k;
+        uint64_t aidx = 0;
+        if (k == 0) p[0] = 255, p[1] = 255;                                  // a0 == a1 == 255: opaque
+        else if (k == 1) p[0] = uint8_t(rnd()), p[1] = p[0];                 // one level
+        else {
+            p[0] = uint8_t(rnd() | 0x80), p[1] = uint8_t(rnd() & 0x7f);      // eight levels, all used
+            for (int t = 0; t < 16; t++) aidx |= uint64_t(t & 7) << (3 * t);
+        }
+        if (k == 1 && b % 2) aidx = 0x249249249249ull & 0xFFFFFFFFFFFFull;   // index 1 everywhere: still one level
+        for (int i = 0; i < 6; i++) p[2 + i] = uint8_t(aidx >> (8 * i));
+        uint16_t c0 = uint16_t(rnd()), c1 = uint16_t(rnd());
+        if (b % 4 == 0 && c0 > c1) std::swap(c0, c1);  // c0 <= c1: BC3 still decodes four colours
+        const uint32_t idx = rnd() | rnd() << 16;
+        p[8] = uint8_t(c0), p[9] = uint8_t(c0 >> 8), p[10] = uint8_t(c1), p[11] = uint8_t(c1 >> 8);
+        memcpy(p + 12, &idx, 4);
+    }
+    std::vector<uint8_t> out(size_t(BXN) * BYN * 16), ref(size_t(STRIDE) * 4 * size_t(BYN) * 4 * 4);
+    const size_t encoded = TranscodeBc3ToAstc4x4(out.data(), bc.data(), STRIDE, BXN, BYN);
+    size_t varied = 0;
+    for (int by = 0; by < BYN; by++)
+        for (int bx = 0; bx < BXN; bx++) varied += kind[size_t(by) * STRIDE + bx] == 2;
+    CHECK(encoded == varied);
+    BcDecode(BcKind::BC3, bc.data(), STRIDE, BYN, ref.data(), STRIDE * 4, BYN * 4);
+    int max_rewrite = 0, max_alpha_enc = 0;
+    bool ok = true;
+    for (int by = 0; by < BYN; by++)
+        for (int bx = 0; bx < BXN; bx++) {
+            uint8_t d[16][4];
+            ok = ok && DecodeAstc4x4Block(&out[(size_t(by) * BXN + bx) * 16], d);
+            const int k = kind[size_t(by) * STRIDE + bx];
+            for (int t = 0; t < 16; t++) {
+                const uint8_t* r = &ref[((size_t(by) * 4 + t / 4) * STRIDE * 4 + bx * 4 + t % 4) * 4];
+                if (k == 2) {
+                    max_alpha_enc = std::max(max_alpha_enc, std::abs(int(d[t][3]) - int(r[3])));
+                    continue;
+                }
+                for (int c = 0; c < 3; c++) max_rewrite = std::max(max_rewrite, std::abs(int(d[t][c]) - int(r[c])));
+                ok = ok && d[t][3] == r[3];  // one alpha level: exact
+            }
+        }
+    CHECK(ok);
+    CHECK(max_rewrite <= 3);
+    (void)max_alpha_enc;  // blocks whose alpha varies: the encoder's (lossy) result, as with bc_astc
+}
+
 static void TestAstcEncode() {
     using namespace dsr::hle::nvn;
     CHECK(IsAstcEncodable(65) && IsAstcEncodable(72) && !IsAstcEncodable(73) && IsAstcEncodable(77) && IsAstcEncodable(78) && !IsAstcEncodable(79));
@@ -834,6 +997,70 @@ struct BitWriter {
     }
 };
 static int Interp(int a, int c, int w) { return (a * (64 - w) + c * w + 32) >> 6; }
+// The row-copy BcDecode against the earlier texel-by-texel one: random blocks of every kind, sizes with and without
+// edge blocks.
+// Game memory checks after pools are destroyed: only the destroyed memory stops being valid, whether the thread's
+// cache entries are carried over or the pool list is rebuilt (more removals than are kept pending).
+static void TestGuestRangeAfterDestroy() {
+    using dsr::hle::nvn::GuestRangeValid;
+    constexpr int kPools = 80;
+    constexpr size_t kSize = 0x1000;
+    alignas(4096) static uint8_t storage[kPools * kSize];
+    static uint8_t builders[kPools][64], pools[kPools][256];
+    for (int i = 0; i < kPools; i++) {
+        Nvn<void (*)(void*)>("nvnMemoryPoolBuilderSetDefaults")(builders[i]);
+        Nvn<void (*)(void*, void*, size_t)>("nvnMemoryPoolBuilderSetStorage")(builders[i], storage + i * kSize, kSize);
+        CHECK(Nvn<bool (*)(void*, const void*)>("nvnMemoryPoolInitialize")(pools[i], builders[i]));
+    }
+    auto at = [&](int i, size_t off = 0) { return uint64_t(reinterpret_cast<uintptr_t>(storage + i * kSize + off)); };
+    // Fill the cache with the whole block, then destroy pool 10.
+    for (int i = 0; i < kPools; i++) CHECK(GuestRangeValid(at(i, 16), 64));
+    CHECK(GuestRangeValid(at(0), kPools * kSize));
+    auto finalize = Nvn<void (*)(void*)>("nvnMemoryPoolFinalize");
+    finalize(pools[10]);
+    CHECK(GuestRangeValid(at(9, 16), 64));
+    CHECK(GuestRangeValid(at(11, 16), 64));
+    CHECK(!GuestRangeValid(at(10, 16), 64));
+    CHECK(!GuestRangeValid(at(9, 16), kSize));  // runs into the destroyed pool
+    CHECK(GuestRangeValid(at(30, 16), 64));
+    CHECK(GuestRangeValid(at(11), (kPools - 11) * kSize));
+    // Many more destroyed at once than are kept pending: the list is rebuilt.
+    for (int i = 20; i < kPools; i += 1)
+        if (i != 70) finalize(pools[i]);
+    CHECK(!GuestRangeValid(at(30, 16), 64));
+    CHECK(GuestRangeValid(at(70, 16), 64));
+    CHECK(GuestRangeValid(at(15, 16), 64));
+    CHECK(!GuestRangeValid(at(69, 16), 64));
+    finalize(pools[70]);
+    CHECK(!GuestRangeValid(at(70, 16), 64));
+    for (int i = 0; i < 20; i++)
+        if (i != 10) finalize(pools[i]);
+    CHECK(!GuestRangeValid(at(0, 16), 64));
+}
+
+static void TestBcDecodeRows() {
+    using dsr::hle::nvn::BcKind;
+    uint32_t seed = 12345;
+    auto rnd = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return uint8_t(seed >> 24);
+    };
+    const BcKind kinds[] = {BcKind::BC1, BcKind::BC2, BcKind::BC3, BcKind::BC4U, BcKind::BC4S, BcKind::BC5U,
+                            BcKind::BC5S, BcKind::BC6H_U, BcKind::BC6H_S, BcKind::BC7};
+    const int sizes[][2] = {{4, 4}, {16, 8}, {13, 7}, {1, 1}, {5, 9}, {64, 3}};
+    for (BcKind k : kinds)
+        for (auto& sz : sizes) {
+            const int w = sz[0], h = sz[1], bx = (w + 3) / 4, by = (h + 3) / 4;
+            const int bb = (k == BcKind::BC1 || k == BcKind::BC4U || k == BcKind::BC4S) ? 8 : 16;
+            std::vector<uint8_t> blocks(size_t(bx) * by * bb);
+            for (auto& v : blocks) v = rnd();
+            const size_t n = size_t(w) * h * dsr::hle::nvn::BcDecodedBytes(k);
+            std::vector<uint8_t> a(n + 64, 0xAB), b(n + 64, 0xAB);
+            dsr::hle::nvn::BcDecode(k, blocks.data(), bx, by, a.data(), w, h);
+            dsr::hle::nvn::BcDecodeReference(k, blocks.data(), bx, by, b.data(), w, h);
+            CHECK(a == b);  // the same texels, and nothing written past the image
+        }
+}
 static void TestBc7Bc6h() {
     using dsr::hle::nvn::BcDecode;
     using dsr::hle::nvn::BcKind;
@@ -1164,9 +1391,136 @@ static void TestCheats() {
     CHECK(!Validate({0xE0000000}).empty());              // unknown type
 }
 
+// Translated shaders on disk: kept across opens, keyed, a torn last entry cut off, another build starts over.
+static void TestShaderDiskCache() {
+    using dsr::hle::nvn::shader::ShaderDiskCache;
+    using dsr::hle::nvn::shader::TranslateResult;
+    char path[] = "/tmp/dsr_shc_testXXXXXX";
+    const int tfd = mkstemp(path);
+    CHECK(tfd >= 0);
+    close(tfd);
+    ShaderDiskCache::Key k1{{1, 2, 3, 4, 5, 6, 7}}, k2{{1, 2, 3, 4, 5, 6, 8}};
+    TranslateResult r;
+    r.ok = true;
+    r.info.instruction_count = 42;
+    r.info.cbuf_mask = 5;
+    r.spirv = {0x07230203, 1, 2, 3, 4};
+    {
+        ShaderDiskCache c;
+        CHECK(c.Open(path, "abc", 0));
+        TranslateResult o;
+        CHECK(!c.Find(k1, &o));
+        c.Add(k1, r);
+        r.spirv.push_back(9);
+        c.Add(k2, r);
+        CHECK(c.Flush() == 2);
+        CHECK(c.Find(k1, &o) && o.spirv.size() == 5 && o.info.instruction_count == 42 && o.info.cbuf_mask == 5);
+    }
+    {
+        // A torn write after the two entries.
+        FILE* f = fopen(path, "ab");
+        CHECK(f);
+        fwrite("\x45\x58\x48\x53garbage", 1, 11, f);
+        fclose(f);
+        ShaderDiskCache c;
+        CHECK(c.Open(path, "abc", 0));
+        CHECK(c.Entries() == 2);
+        TranslateResult o;
+        CHECK(c.Find(k2, &o) && o.spirv.size() == 6 && o.spirv[5] == 9);
+    }
+    {
+        ShaderDiskCache c;
+        CHECK(c.Open(path, "abd", 0));
+        CHECK(c.Entries() == 0 && c.StartedOver());
+    }
+    unlink(path);
+}
+
+// Mods: IPS / IPS32 / .pchtxt parsing, build id matching, folder scan and order.
+static void TestMods() {
+    using namespace dsr::mods;
+    const std::string bid = "5a797a3a5da6c4f3468cb7c84e4dde630000000000000000";
+    CHECK(BuildIdMatches("5A797A3A5DA6C4F3468CB7C84E4DDE63", bid));
+    CHECK(BuildIdMatches("5a797a3a5da6c4f3468cb7c84e4dde6300000000000000000000000000000000", bid));
+    CHECK(!BuildIdMatches("df3766a2aaaaaaaa", bid));
+    CHECK(!BuildIdMatches("5a797a3a", bid));  // too short to tell
+    // IPS: one record at 0x104 (image 4), one run of 3 x 0xAA at 0x200.
+    std::vector<uint8_t> ips = {'P', 'A', 'T', 'C', 'H', 0x00, 0x01, 0x04, 0x00, 0x02, 0x11, 0x22,
+                                0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x03, 0xAA, 'E', 'O', 'F'};
+    std::vector<BytePatch> p;
+    std::string err;
+    CHECK(ParseIps(ips, &p, &err));
+    CHECK(p.size() == 2 && p[0].offset == 4 && p[0].bytes == std::vector<uint8_t>({0x11, 0x22}));
+    CHECK(p[1].offset == 0x100 && p[1].bytes == std::vector<uint8_t>(3, 0xAA));
+    std::vector<uint8_t> ips32 = {'I', 'P', 'S', '3', '2', 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x7F,
+                                  'E', 'E', 'O', 'F'};
+    p.clear();
+    CHECK(ParseIps(ips32, &p, &err));
+    CHECK(p.size() == 1 && p[0].offset == 0x100000 - 0x100 && p[0].bytes[0] == 0x7F);
+    std::vector<uint8_t> bad = {'P', 'A', 'T', 'C', 'H', 0x00, 0x01};
+    p.clear();
+    CHECK(!ParseIps(bad, &p, &err));
+    const char* pch =
+        "@nsobid-5A797A3A5DA6C4F3468CB7C84E4DDE63\n"
+        "@flag offset_shift 0x100\n"
+        "@enabled\n"
+        "00001000 1F2003D5 // nop\n"
+        "@disabled\n"
+        "00002000 C0035FD6\n"
+        "@enabled\n"
+        "00003000 \"hi\\n\"\n"
+        "@stop\n"
+        "00004000 00\n";
+    p.clear();
+    CHECK(ParsePchtxt(pch, bid, &p, &err));
+    CHECK(p.size() == 2);
+    CHECK(p[0].offset == 0x1000 && p[0].bytes == std::vector<uint8_t>({0x1F, 0x20, 0x03, 0xD5}));
+    CHECK(p[1].offset == 0x3000 && p[1].bytes == std::vector<uint8_t>({'h', 'i', '\n'}));
+    p.clear();
+    CHECK(ParsePchtxt(pch, "df3766a2" + std::string(56, '1'), &p, &err) && p.empty());  // another build
+    // Scan: folder layouts and order.
+    char tmpl[] = "/tmp/dsr_mods_XXXXXX";
+    const std::string root = mkdtemp(tmpl);
+    auto mk = [&](const std::string& rel) {
+        std::string cur = root;
+        size_t b = 0;
+        while (b < rel.size()) {
+            size_t e = rel.find('/', b);
+            if (e == std::string::npos) e = rel.size();
+            cur += "/" + rel.substr(b, e - b);
+            mkdir(cur.c_str(), 0775);
+            b = e + 1;
+        }
+    };
+    mk("B Dub/romfs/movww");
+    mk("A Fix/exefs");
+    mk("load/01004AB00A260800/C/romfs");
+    mk("Zip/Inner/romfs");
+    mk("empty/nothing");
+    std::vector<Mod> m = Scan(root, "Zip/Inner|B Dub", "A Fix");
+    CHECK(m.size() == 4);
+    CHECK(m[0].id == "Zip/Inner" && m[1].id == "B Dub" && m[2].id == "A Fix" &&
+          m[3].id == "load/01004AB00A260800/C");
+    CHECK(m[0].enabled && !m[2].enabled);
+    FILE* f = fopen((root + "/B Dub/romfs/movww/frpg_title.mp4").c_str(), "wb");
+    CHECK(f != nullptr);
+    if (f) fclose(f);
+    Start(root, "", "");
+    std::string host;
+    CHECK(FindRom("/movww/frpg_title.mp4", &host) && host == root + "/B Dub/romfs/movww/frpg_title.mp4");
+    CHECK(FindRom("MOVWW\\FRPG_TITLE.MP4", &host));  // case-insensitive fallback
+    CHECK(!FindRom("movww/frpg_opening.mp4", &host));
+    CHECK(RomDirs("movww").size() == 1);
+    Start("", "", "");
+    CHECK(!FindRom("movww/frpg_title.mp4", &host));
+    std::string cmd = "rm -rf '" + root + "'";
+    CHECK(system(cmd.c_str()) == 0);
+}
+
 int main() {
     struct T { const char* name; void (*fn)(); } tests[] = {
         {"lz4", TestLz4},
+        {"shader_disk_cache", TestShaderDiskCache},
         {"sha256", TestSha256},
         {"standard_allocator", TestStandardAllocator},
         {"os_sync", TestOsSync},
@@ -1176,10 +1530,16 @@ int main() {
         {"block_linear", TestBlockLinear},
         {"etc_encode", TestEtcEncode},
         {"astc_encode", TestAstcEncode},
+        {"bc1_to_astc", TestBc1ToAstc},
+        {"bc3_to_astc", TestBc3ToAstc},
+        {"flat_map", TestFlatMap},
         {"astc_block_sizes", TestAstcBlockSizes},
         {"bc7_bc6h", TestBc7Bc6h},
+        {"guest_range_after_destroy", TestGuestRangeAfterDestroy},
+        {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},
+        {"mods", TestMods},
 #if defined(__aarch64__)
         {"abi_arm64", TestAbi},
 #endif

@@ -59,8 +59,6 @@ void DumpShader(uint64_t code_address, const void* code, size_t code_size, const
             LOGW(kTag, "could not create the shader dump file");
     }
     const uint32_t index = g_count++;
-    if (index < 8 || index % 100 == 0)
-        LOGI(kTag, "shader %u: %zu bytes of code, %zu bytes of control data", index, code_size, control_size);
     if (g_fd < 0) return;
     struct Header {
         char magic[4];

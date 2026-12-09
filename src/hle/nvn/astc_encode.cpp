@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstring>
 
+#include "hle/nvn/bc_decode.h"
+
 namespace dsr::hle::nvn {
 
 // BC1 / BC3 and BC7 (77 / 78: decoded by software, then 1 byte per texel as ASTC 4x4 instead of 4 as RGBA8).
@@ -282,6 +284,158 @@ bool DecodeAstc4x4Block(const uint8_t* b, uint8_t out[16][4]) {
         for (int c = 0; c < 4; c++) out[i][c] = uint8_t(Lerp(e0[c], e1[c], kWeight[q]));
     }
     return true;
+}
+
+// ---- BC1 straight to ASTC 4x4 ------------------------------------------------------------------------------------
+// A BC1 block is two RGB565 end colours and a 2-bit index per texel picking one of four colours a third apart on the
+// line between them; the ASTC 4x4 blocks above are two 8-bit end colours and a 2-bit weight per texel, the weights
+// 0, 21, 43 and 64 (of 64): the same line in the same steps (within a level). So a four-colour block is rewritten,
+// not encoded: the ends widened to 8 bits, the indices renumbered (BC1 0, 1, 2, 3 = weights 0, 3, 1, 2), no search.
+// Three-colour blocks (the halfway colour, and black or transparent) that use index 2 or 3 have no such match: those
+// are decoded and encoded by EncodeBlock.
+namespace {
+inline uint8_t Rev8(uint8_t b) {
+    b = uint8_t((b & 0xF0) >> 4 | (b & 0x0F) << 4);
+    b = uint8_t((b & 0xCC) >> 2 | (b & 0x33) << 2);
+    return uint8_t((b & 0xAA) >> 1 | (b & 0x55) << 1);
+}
+inline void Expand565(uint16_t c, int e[3]) {
+    const int r = c >> 11, g = (c >> 5) & 63, b = c & 31;
+    e[0] = r << 3 | r >> 2;
+    e[1] = g << 2 | g >> 4;
+    e[2] = b << 3 | b >> 2;
+}
+// The block's texels as the GPU decodes BC1 (punch_through: index 3 of a three-colour block is transparent).
+void DecodeBc1Block(const uint8_t* bc, bool punch_through, uint8_t px[16][4]) {
+    const uint16_t c0 = uint16_t(bc[0] | bc[1] << 8), c1 = uint16_t(bc[2] | bc[3] << 8);
+    int e0[3], e1[3];
+    Expand565(c0, e0);
+    Expand565(c1, e1);
+    uint8_t pal[4][4];
+    for (int c = 0; c < 3; c++) {
+        pal[0][c] = uint8_t(e0[c]);
+        pal[1][c] = uint8_t(e1[c]);
+        if (c0 > c1) {
+            pal[2][c] = uint8_t((2 * e0[c] + e1[c]) / 3);
+            pal[3][c] = uint8_t((e0[c] + 2 * e1[c]) / 3);
+        } else {
+            pal[2][c] = uint8_t((e0[c] + e1[c]) / 2);
+            pal[3][c] = 0;
+        }
+    }
+    pal[0][3] = pal[1][3] = pal[2][3] = 255;
+    pal[3][3] = c0 <= c1 && punch_through ? 0 : 255;
+    uint32_t idx;
+    memcpy(&idx, bc + 4, 4);
+    for (int i = 0; i < 16; i++) memcpy(px[i], pal[(idx >> (2 * i)) & 3], 4);
+}
+// A four-colour BC1 colour block (8 bytes) as ASTC 4x4 with the same colours: CEM 8 (RGB) when alpha < 0, else CEM 12
+// (RGBA) with both alpha endpoints `alpha` (a block whose alpha is one value: BC3). 17 + 64 endpoint bits stay below
+// the 32 weight bits at the top. The caller has checked the block is four-colour (or forced: BC2 / BC3 colour).
+inline void ColourBlockToAstc(const uint8_t* bc, int alpha, uint8_t out[16]) {
+    const uint16_t c0 = uint16_t(bc[0] | bc[1] << 8), c1 = uint16_t(bc[2] | bc[3] << 8);
+    uint32_t idx;
+    memcpy(&idx, bc + 4, 4);
+    const uint32_t lo = idx & 0x55555555u, hi = (idx >> 1) & 0x55555555u;
+    int e[2][4];
+    Expand565(c0, e[0]);
+    Expand565(c1, e[1]);
+    e[0][3] = e[1][3] = alpha;
+    // Per texel: 00 -> 00, 01 -> 11, 10 -> 01, 11 -> 10 (weight bit 0 = lo ^ hi, bit 1 = lo).
+    uint32_t q = (lo ^ hi) | lo << 1;
+    // CEM 8 / 12 read the ends swapped and blue-contracted when the second one's sum is smaller: the darker goes first.
+    if (e[1][0] + e[1][1] + e[1][2] < e[0][0] + e[0][1] + e[0][2]) {
+        for (int c = 0; c < 3; c++) std::swap(e[0][c], e[1][c]);
+        q = ~q;  // weight 3 - w
+    }
+    const int nc = alpha < 0 ? 3 : 4;
+    uint64_t w0 = kBlockMode | uint64_t(nc == 3 ? 8 : 12) << 13, w1 = 0;  // bits 0..63, 64..127
+    int pos = 17;
+    for (int c = 0; c < nc; c++) {
+        for (int k = 0; k < 2; k++, pos += 8) {
+            const uint64_t v = uint64_t(e[k][c]);
+            if (pos + 8 <= 64) w0 |= v << pos;
+            else if (pos >= 64) w1 |= v << (pos - 64);
+            else w0 |= v << pos, w1 |= v >> (64 - pos);
+        }
+    }
+    for (int i = 0; i < 8; i++) out[i] = uint8_t(w0 >> (8 * i));
+    for (int i = 0; i < 8; i++) out[8 + i] = uint8_t(w1 >> (8 * i));
+    // Weight i's bit b sits at bit 127 - (2i + b): the 32 bits of q reversed into bytes 15..12.
+    out[15] |= Rev8(uint8_t(q));
+    out[14] |= Rev8(uint8_t(q >> 8));
+    out[13] |= Rev8(uint8_t(q >> 16));
+    out[12] |= Rev8(uint8_t(q >> 24));
+}
+// One BC1 block; false when it needs the encoder.
+inline bool Bc1BlockToAstc(const uint8_t* bc, uint8_t out[16]) {
+    const uint16_t c0 = uint16_t(bc[0] | bc[1] << 8), c1 = uint16_t(bc[2] | bc[3] << 8);
+    uint32_t idx;
+    memcpy(&idx, bc + 4, 4);
+    if (c0 <= c1 && ((idx >> 1) & 0x55555555u)) return false;  // three-colour block using the halfway colour or index 3
+    ColourBlockToAstc(bc, -1, out);
+    return true;
+}
+// A BC3 alpha block's value when all 16 texels decode to the same one, else -1.
+inline int UniformAlpha(const uint8_t* ab) {
+    const int a0 = ab[0], a1 = ab[1];
+    uint64_t idx = 0;
+    for (int i = 0; i < 6; i++) idx |= uint64_t(ab[2 + i]) << (8 * i);
+    int pal[8] = {a0, a1};
+    if (a0 > a1)
+        for (int k = 1; k <= 6; k++) pal[k + 1] = ((7 - k) * a0 + k * a1) / 7;
+    else {
+        for (int k = 1; k <= 4; k++) pal[k + 1] = ((5 - k) * a0 + k * a1) / 5;
+        pal[6] = 0;
+        pal[7] = 255;
+    }
+    const int v = pal[idx & 7];
+    for (int i = 1; i < 16; i++)
+        if (pal[(idx >> (3 * i)) & 7] != v) return -1;
+    return v;
+}
+}  // namespace
+
+size_t TranscodeBc1ToAstc4x4(uint8_t* out, const uint8_t* blocks, int src_stride_blocks, int bxn, int byn,
+                             bool punch_through) {
+    size_t encoded = 0;
+    for (int by = 0; by < byn; by++)
+        for (int bx = 0; bx < bxn; bx++) {
+            const uint8_t* bc = blocks + (size_t(by) * size_t(src_stride_blocks) + size_t(bx)) * 8;
+            uint8_t* o = out + (size_t(by) * size_t(bxn) + size_t(bx)) * 16;
+            if (Bc1BlockToAstc(bc, o)) continue;
+            uint8_t px[16][4];
+            DecodeBc1Block(bc, punch_through, px);
+            EncodeBlock(px, o);
+            encoded++;
+        }
+    return encoded;
+}
+
+// ---- BC3 straight to ASTC 4x4 ------------------------------------------------------------------------------------
+// A BC3 block is a BC1 colour block (always four colours) after an alpha block of its own: 3-bit indices between two
+// 8-bit alpha ends. ASTC 4x4 has no room for both index sets at their precision, but most blocks have one alpha
+// value throughout (opaque, or a constant level): their colour is rewritten as BC1's is, with that alpha as both
+// alpha endpoints (or CEM 8 when it is 255). Blocks whose alpha varies are decoded and encoded by EncodeBlock (as
+// bc_astc does).
+size_t TranscodeBc3ToAstc4x4(uint8_t* out, const uint8_t* blocks, int src_stride_blocks, int bxn, int byn, bool quick) {
+    QuickScope qs(quick);
+    size_t encoded = 0;
+    for (int by = 0; by < byn; by++)
+        for (int bx = 0; bx < bxn; bx++) {
+            const uint8_t* bc = blocks + (size_t(by) * size_t(src_stride_blocks) + size_t(bx)) * 16;
+            uint8_t* o = out + (size_t(by) * size_t(bxn) + size_t(bx)) * 16;
+            const int a = UniformAlpha(bc);
+            if (a >= 0) {
+                ColourBlockToAstc(bc + 8, a == 255 ? -1 : a, o);
+                continue;
+            }
+            uint8_t px[16][4];
+            BcDecode(BcKind::BC3, bc, 1, 1, &px[0][0], 4, 4);
+            EncodeBlock(px, o);
+            encoded++;
+        }
+    return encoded;
 }
 
 // ---- 6x6 and 8x8 blocks, and two-channel (BC5) textures ------------------------------------------------------------

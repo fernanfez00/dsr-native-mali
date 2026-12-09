@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "hle/nvn/shader/spirv_builder.h"
 #include "hle/nvn/shader/translator.h"
 
 using namespace dsr::hle::nvn::shader;
@@ -25,6 +26,8 @@ int main(int argc, char** argv) {
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) d.insert(d.end(), buf, buf + n);
     fclose(f);
+    // DSR_SAFE_SPIRV=1: the pvr_safe form (no debug names, no Invariant, no variable initializers).
+    if (const char* e = getenv("DSR_SAFE_SPIRV")) dsr::spv::g_safe_spirv = atoi(e) != 0;
     std::vector<int> only;
     for (int k = 3; k < argc; k++) only.push_back(atoi(argv[k]));
 

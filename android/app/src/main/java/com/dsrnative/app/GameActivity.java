@@ -644,6 +644,11 @@ public class GameActivity extends NativeActivity {
     @Override
     protected void onDestroy() {
         KeepAliveService.apply(this, false);  // the notification goes with the game
+        // Android can destroy this activity and create a new one while the game keeps running (time on the home
+        // screen): overlays and the menu go with this one, the new one gets its own (android_main re-attaches them).
+        TouchControls.activityDestroyed(this);
+        FpsCounter.activityDestroyed(this);
+        SettingsMenu.activityDestroyed(this);
         super.onDestroy();
     }
 

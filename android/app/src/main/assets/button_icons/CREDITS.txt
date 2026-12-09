@@ -1,0 +1,7 @@
+Button icons (Settings > Controls > Controller > Button icons)
+
+PlayStation: "DSR Playstation 3 Icons" by luizclaudio98 (Nexus Mods), a free modders resource.
+Xbox 360:    "x360 remastered" by LockedDream (Nexus Mods), a free modders resource.
+
+Each .dsri file holds only that set's icons, fitted into the Switch game's icon atlas layout
+(tools/button_icons/convert.py); the app lays them over the atlas the game loads from your own copy.

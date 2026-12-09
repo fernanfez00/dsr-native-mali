@@ -45,11 +45,15 @@ constexpr const char* kTag = "nvn";
 // the game submits more than once (static command sets) are kept regardless (up to kMaxKept).
 constexpr size_t kMaxHandles = 512;
 constexpr size_t kMaxKept = 2048;
+// Lists not yet called or submitted when they would be dropped from the recent ones: recorded ahead for later use
+// (a per-frame list is submitted right after recording), kept apart up to this many.
+constexpr size_t kMaxUnused = 2048;
 // Upload lists (a staging buffer -> texture copy and little else) are kept apart, up to this many: the engine
 // records one when it creates a CPU-writable texture and calls it (CallCommands) whenever the CPU has written
 // the texture, possibly minutes later. The player's face texture is filled that way after the save loads; its
 // list had long been dropped from the recent ones, so the face stayed black.
 constexpr size_t kMaxUploads = 4096;
+constexpr size_t kMaxKeptUploads = 256;  // transfer lists called repeatedly (see EndRecording)
 
 // The game checks GetCommandMemoryUsed before submitting and skips buffers that report 0, so report a
 // plausible figure: an estimate of what real NVN would have written, reset when memory is (re)added.
@@ -70,7 +74,9 @@ std::unordered_map<uint64_t, std::shared_ptr<const CmdList>> g_handles;
 std::deque<uint64_t> g_handle_order;
 std::unordered_map<uint64_t, uint32_t> g_submit_counts;  // submissions per live handle
 std::deque<uint64_t> g_kept;                               // handles submitted twice or more
+std::deque<uint64_t> g_unused;                             // handles recorded ahead, not used yet (kMaxUnused)
 std::deque<uint64_t> g_uploads;                            // upload lists (see kMaxUploads)
+std::deque<uint64_t> g_kept_uploads;  // upload lists called repeatedly (see EndRecording)
 uint64_t g_next_handle = 1;
 
 GpuStats g_stats;
@@ -216,10 +222,18 @@ void AddControlMemory(void* cb, void*, size_t) { RecorderOf(cb).control_used = 0
 // Field reads only: Table::Copy would copy the whole recorder, every command recorded so far included.
 size_t GetCommandMemoryUsed(const void* cb) { return RecorderOf(const_cast<void*>(cb)).command_used; }
 size_t GetControlMemoryUsed(const void* cb) { return RecorderOf(const_cast<void*>(cb)).control_used; }
+// Transfer lists: a few commands with a copy among them. Kept apart, like upload lists (kMaxUploads): the engine
+// records them once, when it creates the resource, and calls them (CallCommands) whenever it needs the transfer,
+// possibly much later. Besides texture uploads (a staging buffer -> texture), the light adaptation's read-back
+// (the 16x16 exposure texture -> a CPU-readable pool, read by the game's exposure reader): recorded at start-up,
+// first called ~14 s later, by then dropped from the recent lists ("handle 6 / 8 is no longer known"), so the reader
+// read 0, fell back to its default and the auto exposure never worked: the picture too dark (Thor 18:34 log).
 bool IsUploadList(const CmdList& l) {
     if (l.empty() || l.size() > 8) return false;
     for (const Cmd& c : l)
-        if (c.type == CmdType::CopyBufferToTexture) return true;
+        if (c.type == CmdType::CopyBufferToTexture || c.type == CmdType::CopyTextureToBuffer ||
+            c.type == CmdType::CopyTexture || c.type == CmdType::CopyBufferToBuffer)
+            return true;
     return false;
 }
 uint64_t EndRecording(void* cb) {
@@ -245,9 +259,25 @@ uint64_t EndRecording(void* cb) {
     if (upload) {  // kept apart, for as long as the game may call it
         g_uploads.push_back(h);
         while (g_uploads.size() > kMaxUploads) {
-            g_handles.erase(g_uploads.front());
-            g_submit_counts.erase(g_uploads.front());
+            const uint64_t old = g_uploads.front();
             g_uploads.pop_front();
+            // A transfer list the game calls again and again (the light adaptation's read-back, recorded at start-up
+            // and called every frame) is not a one-off upload: the oldest by recording, it was the first dropped
+            // once 4096 texture uploads had been recorded after it (Samsung A15 log 12-03 12:54:57, two minutes in:
+            // "handle 6 / 8 is no longer known"; the auto exposure stopped, and after a renderer restart the picture
+            // stayed black). Kept in a list of its own.
+            auto sc = g_submit_counts.find(old);
+            if (sc != g_submit_counts.end() && sc->second >= 2) {
+                g_kept_uploads.push_back(old);
+                while (g_kept_uploads.size() > kMaxKeptUploads) {
+                    g_handles.erase(g_kept_uploads.front());
+                    g_submit_counts.erase(g_kept_uploads.front());
+                    g_kept_uploads.pop_front();
+                }
+                continue;
+            }
+            g_handles.erase(old);
+            if (sc != g_submit_counts.end()) g_submit_counts.erase(sc);
         }
         return h;
     }
@@ -258,6 +288,15 @@ uint64_t EndRecording(void* cb) {
         auto sc = g_submit_counts.find(old);
         if (sc != g_submit_counts.end() && sc->second >= 2) {
             g_kept.push_back(old);  // reused: keep
+            continue;
+        }
+        if (sc == g_submit_counts.end()) {  // never called or submitted yet: recorded for later use, keep
+            g_unused.push_back(old);
+            while (g_unused.size() > kMaxUnused) {
+                const uint64_t u = g_unused.front();
+                g_unused.pop_front();
+                if (!g_submit_counts.count(u)) g_handles.erase(u);  // used meanwhile: in g_kept or still referenced
+            }
             continue;
         }
         if (sc != g_submit_counts.end()) g_submit_counts.erase(sc);
@@ -452,11 +491,6 @@ void SetSamplerPool(void* cb, const void* pool) {
     c.type = CmdType::SetSamplerPool;
     c.src_addr = reinterpret_cast<uint64_t>(pool);
     Append(cb, std::move(c));
-    static std::mutex m;
-    static std::unordered_map<const void*, int> seen;
-    std::lock_guard<std::mutex> lk(m);
-    if (seen.size() < 16 && seen.emplace(pool, 0).second)
-        LOGI(kTag, "command buffer %p binds sampler pool %p (%zu pools bound so far)", cb, pool, seen.size());
 }
 void BindTexture(void* cb, int stage, int index, uint64_t handle) {
     BindOne(cb, CmdType::BindTextures, ResolveHandle(cb, handle), stage, index);
@@ -503,9 +537,6 @@ void SetScissors(void* cb, int first, int n, const int* v) {
 void SetDepthRange(void* cb, float n, float f) { SetF(cb, CmdType::SetDepthRange, n, f); }
 // Depth bias (polygon offset), as glPolygonOffsetClamp: used by the game's shadow map passes.
 void SetPolygonOffsetClamp(void* cb, float factor, float units, float clamp) {
-    static std::atomic<int> logged{0};
-    if (logged.fetch_add(1) < 4)
-        LOGI("nvn", "polygon offset: factor %g, units %g, clamp %g", factor, units, clamp);
     SetF(cb, CmdType::SetPolygonOffset, factor, units, clamp);
 }
 void SetAlphaRef(void* cb, float ref) { SetF(cb, CmdType::SetAlphaRef, ref); }
@@ -811,9 +842,6 @@ int SyncWait(const void* sync, uint64_t timeout_ns) {
         auto it = g_sync_targets.find(sync);
         if (it != g_sync_targets.end()) target = it->second;
     }
-    static std::atomic<int> logged{0};
-    if (logged < 6 && logged++ < 6)
-        LOGI(kTag, "nvnSyncWait(%p): %s", sync, !target ? "no pending work" : Queue().Completed() >= target ? "already done" : "waits");
     if (!target || Queue().Completed() >= target) return 0;
     DSR_NOTE_WAIT("nvnSyncWait", sync);
     os::BlockedScope blocked;
@@ -971,7 +999,10 @@ uint64_t GpuEnqueue(std::function<void()> task) { return Queue().Enqueue(std::mo
 void GpuWait(uint64_t seq) {
     if (Queue().Completed() >= seq) return;
     WaitTimer wt{0};
+    const auto t0 = std::chrono::steady_clock::now();
     Queue().Wait(seq);
+    dsr::profiler::NoteWait("render thread (present)",
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 }
 void TakeGameWaits(double* present_ms, double* sync_ms) {
     *present_ms = g_game_wait_ns[0].exchange(0) / 1e6;

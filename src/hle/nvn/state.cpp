@@ -37,21 +37,6 @@ std::unordered_map<const void*, std::unordered_map<int, SamplerObj>> g_sampler_p
 std::unordered_map<const void*, std::shared_ptr<const ShaderCode>> g_programs;
 std::atomic<int> g_depth_mode{0}, g_origin_mode{0};
 
-// Logs each distinct (what, value) once.
-void Seen(const char* what, int a, int b = 0, int c = 0, int d = 0) {
-    // Called by setters on every use: repeats are filtered per thread first (no lock, no strings).
-    thread_local std::unordered_set<uint64_t> recent;
-    const uint64_t key = ((reinterpret_cast<uintptr_t>(what) * 0x9E3779B97F4A7C15ull ^ uint64_t(uint32_t(a))) *
-                              0x100000001B3ull ^
-                          uint64_t(uint32_t(b)) << 32 ^ uint64_t(uint32_t(c)) << 16 ^ uint64_t(uint32_t(d)));
-    if (recent.size() > 4096 || !recent.insert(key).second) return;
-    static std::mutex m;
-    static std::set<std::tuple<std::string, int, int, int, int>> seen;
-    std::lock_guard<std::mutex> lk(m);
-    if (seen.size() < 400 && seen.insert({what, a, b, c, d}).second)
-        LOGI(kTag, "%s: %d %d %d %d", what, a, b, c, d);
-}
-
 // ---- blend ----------------------------------------------------------------------------------------------
 void BlendSetDefaults(void* s) { g_blend.Reset(s); }
 void BlendSetTarget(void* s, int t) { g_blend.Get(s).target = t; }
@@ -61,13 +46,11 @@ void BlendSetFunc(void* s, int src_rgb, int dst_rgb, int src_a, int dst_a) {
     b.dst_rgb = dst_rgb;
     b.src_a = src_a;
     b.dst_a = dst_a;
-    Seen("blend func", src_rgb, dst_rgb, src_a, dst_a);
 }
 void BlendSetEquation(void* s, int rgb, int a) {
     auto& b = g_blend.Get(s);
     b.eq_rgb = rgb;
     b.eq_a = a;
-    Seen("blend equation", rgb, a);
 }
 // ---- color ----------------------------------------------------------------------------------------------
 void ColorSetDefaults(void* s) { g_color.Reset(s); }
@@ -82,7 +65,6 @@ void ColorSetBlendEnable(void* s, int index, bool enable) {
 void ColorSetLogicOp(void* s, int op) { g_color.Get(s).logic_op = op; }
 void ColorSetAlphaTest(void* s, int func) {
     g_color.Get(s).alpha_func = func;
-    Seen("alpha test", func);
 }
 // ---- channel mask --------------------------------------------------------------------------------------
 void ChannelSetDefaults(void* s) { g_channel.Reset(s); }
@@ -98,7 +80,6 @@ void DepthSetTest(void* s, bool e) { g_depth.Get(s).depth_test = e; }
 void DepthSetWrite(void* s, bool e) { g_depth.Get(s).depth_write = e; }
 void DepthSetFunc(void* s, int f) {
     g_depth.Get(s).depth_func = f;
-    Seen("depth func", f);
 }
 void StencilSetTest(void* s, bool e) { g_depth.Get(s).stencil_test = e; }
 // face: 1 FRONT, 2 BACK, 3 FRONT_AND_BACK
@@ -106,7 +87,6 @@ void StencilSetFunc(void* s, int face, int func) {
     auto& d = g_depth.Get(s);
     if (face & 1) d.stencil_func[0] = func;
     if (face & 2) d.stencil_func[1] = func;
-    Seen("stencil func", face, func);
 }
 void StencilSetOp(void* s, int face, int fail, int dfail, int dpass) {
     auto& d = g_depth.Get(s);
@@ -116,17 +96,14 @@ void StencilSetOp(void* s, int face, int fail, int dfail, int dpass) {
             d.depth_fail[i] = dfail;
             d.depth_pass[i] = dpass;
         }
-    Seen("stencil op", face, fail, dfail, dpass);
 }
 // ---- polygon -------------------------------------------------------------------------------------------
 void PolygonSetDefaults(void* s) { g_polygon.Reset(s); }
 void PolygonSetCull(void* s, int face) {
     g_polygon.Get(s).cull = face;
-    Seen("cull face", face);
 }
 void PolygonSetFront(void* s, int ff) {
     g_polygon.Get(s).front_face = ff;
-    Seen("front face", ff);
 }
 void PolygonSetMode(void* s, int m) { g_polygon.Get(s).mode = m; }
 void PolygonSetOffsetEnables(void* s, int e) { g_polygon.Get(s).offset_enables = e; }
@@ -150,7 +127,6 @@ void AttribSetFormat(void* s, int format, int64_t offset) {
     if (format < 0 || format > 0x3FF || offset < 0 || offset > 0xFFFF)
         LOGW(kTag, "vertex attribute format %d / offset %lld out of the packed range", format, (long long)offset);
     StoreWord(s, (LoadWord(s) & 0xFC00u) | (uint32_t(format) & 0x3FFu) | (uint32_t(offset & 0xFFFF) << 16));
-    Seen("vertex format", format);
 }
 void AttribSetStream(void* s, int stream) { StoreWord(s, (LoadWord(s) & ~0xFC00u) | ((uint32_t(stream) & 63u) << 10)); }
 int AttribGetFormat(const void* s) { return int(LoadWord(s) & 0x3FFu); }
@@ -171,7 +147,6 @@ void ViewSetLayers(void* v, int base, int num) {
 void ViewSetTarget(void* v, int target) { g_views.Get(v).target = target; }
 void ViewSetFormat(void* v, int format) {
     g_views.Get(v).format = format;
-    Seen("texture view format", format);
 }
 int ViewGetFormat(const void* v) { return g_views.Copy(v).format; }
 // Stream state: stride, then divisor (two 32-bit words).
@@ -219,7 +194,6 @@ void SamplerBuilderSetMinMag(void* b, int min, int mag) {
         s.min_filter = min;
         s.mag_filter = mag;
     });
-    Seen("sampler filter", min, mag);
 }
 void SamplerBuilderSetWrap(void* b, int s_, int t, int r) {
     EditSampler(b, [&](SamplerObj& s) {
@@ -227,7 +201,6 @@ void SamplerBuilderSetWrap(void* b, int s_, int t, int r) {
         s.wrap[1] = t;
         s.wrap[2] = r;
     });
-    Seen("sampler wrap", s_, t, r);
 }
 void SamplerBuilderSetLodClamp(void* b, float mn, float mx) {
     EditSampler(b, [&](SamplerObj& s) {
@@ -243,7 +216,6 @@ void SamplerBuilderSetCompare(void* b, int mode, int func) {
         s.compare_mode = mode;
         s.compare_func = func;
     });
-    Seen("sampler compare", mode, func);
 }
 void SamplerBuilderSetAniso(void* b, float a) {
     EditSampler(b, [&](SamplerObj& s) { s.max_anisotropy = a; });
@@ -275,19 +247,6 @@ void TexturePoolRegisterTexture(void* pool, int id, const void* texture, const v
         changed = it == g_texture_ids.end() || it->second.addr != r.addr || it->second.tex.format != r.tex.format ||
                   it->second.tex.width != r.tex.width || it->second.tex.height != r.tex.height ||
                   it->second.view_format != r.view_format;
-        // Diagnostics: the pools textures are registered in (ids are kept per id only), and ids taking another
-        // texture.
-        static std::unordered_set<const void*> pools;
-        if (pools.insert(pool).second)
-            LOGI(kTag, "texture pool %p: first registration (id %d); %zu texture pools seen", pool, id, pools.size());
-        static int rereg = 0;
-        if (it != g_texture_ids.end() && changed && rereg < 12) {
-            rereg++;
-            LOGI(kTag, "texture id %d now names another texture: %dx%d fmt %d @%llx -> %dx%d fmt %d @%llx", id,
-                 it->second.tex.width, it->second.tex.height, it->second.tex.format,
-                 (unsigned long long)it->second.addr, r.tex.width, r.tex.height, r.tex.format,
-                 (unsigned long long)r.addr);
-        }
         g_texture_ids[id] = r;
     }
     // A texture (re)registered under this id: its memory may hold a newly streamed-in texture (the game reuses
@@ -297,32 +256,11 @@ void TexturePoolRegisterTexture(void* pool, int id, const void* texture, const v
 void TexturePoolRegisterImage(void* pool, int id, const void* texture, const void* view) {
     TexRef r = MakeTexRef(texture);
     std::lock_guard<std::mutex> lk(g_pool_mutex);
-    static int logged = 0;
-    if (logged++ < 8)
-        LOGI(kTag, "image %d registered: %dx%dx%d format %d target %d", id, r.tex.width, r.tex.height, r.tex.depth,
-             r.tex.format, r.tex.target);
     g_image_ids[id] = r;
 }
 void RegisterSampler(void* pool, int id, const SamplerObj& s) {
     std::lock_guard<std::mutex> lk(g_pool_mutex);
     auto& ids = g_sampler_pools[pool];
-    // Diagnostics: the pools samplers are registered in, ids registered again with other state.
-    if (ids.empty())
-        LOGI(kTag, "sampler pool %p: first registration (id %d); %zu sampler pools seen", pool, id,
-             g_sampler_pools.size());
-    static int changed = 0, crossed = 0;
-    auto old = ids.find(id);
-    if (old != ids.end() && !(old->second == s) && changed < 12) {
-        changed++;
-        LOGI(kTag, "sampler id %d in pool %p now: wrap %d%d%d filter %d/%d compare %d (was wrap %d%d%d compare %d)",
-             id, pool, s.wrap[0], s.wrap[1], s.wrap[2], s.min_filter, s.mag_filter, s.compare_mode,
-             old->second.wrap[0], old->second.wrap[1], old->second.wrap[2], old->second.compare_mode);
-    }
-    auto g = g_sampler_ids.find(id);
-    if (old == ids.end() && g != g_sampler_ids.end() && !(g->second == s) && crossed < 12) {
-        crossed++;
-        LOGI(kTag, "sampler id %d registered in pool %p differs from the same id in another pool", id, pool);
-    }
     ids[id] = s;
     g_sampler_ids[id] = s;
 }
@@ -335,11 +273,9 @@ void SamplerPoolRegisterBuilder(void* pool, int id, const void* builder) {
 // ---- device modes --------------------------------------------------------------------------------------
 void DeviceSetDepthMode(void* dev, int mode) {
     g_depth_mode = mode;
-    LOGI(kTag, "depth mode %d (%s)", mode, mode ? "near is zero" : "OpenGL -1..1");
 }
 void DeviceSetWindowOriginMode(void* dev, int mode) {
     g_origin_mode = mode;
-    LOGI(kTag, "window origin mode %d (%s)", mode, mode ? "upper left" : "lower left");
 }
 
 struct Proc {

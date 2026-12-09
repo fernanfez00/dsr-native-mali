@@ -1,6 +1,7 @@
 #include "common/profiler.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/syscall.h>
@@ -254,6 +255,7 @@ struct SlowFrame {
     int64_t from, to;
     double ms;
     const char* what;  // a string literal
+    std::string sched;  // SchedFrame's text for it (may be empty)
 };
 std::mutex g_slow_mutex;
 std::vector<SlowFrame> g_slow;
@@ -364,7 +366,54 @@ void ReportSlowFrames() {
         LOGI(kTag, "%s (%.1f ms): %s", f.what, f.ms, line.empty() ? "no thread used the CPU much (waiting?)" : line.c_str());
         const std::string blocked = BlockedIn(f.from, f.to);
         if (!blocked.empty()) LOGI(kTag, "  blocked during it: %s", blocked.c_str());
+        if (!f.sched.empty()) LOGI(kTag, "  scheduling during it: %s", f.sched.c_str());
     }
+}
+
+// ---- call chains of one thread (RequestChains) ----
+std::mutex g_chain_mutex;
+std::string g_chain_thread, g_chain_why;
+// The thread's most frequent call chains in the game's code over the samples in the ring (~10 s): what it is
+// doing when it does nothing visible (a loading screen that never ends: the main thread runs its loop, polling).
+void ReportChains() {
+    std::string name, why;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mutex);
+        if (g_chain_thread.empty()) return;
+        name.swap(g_chain_thread);
+        why.swap(g_chain_why);
+    }
+    const int n = g_nslots.load();
+    int slot = -1;
+    for (int i = 0; i < n && slot < 0; i++)
+        if (name == g_slots[i].name) slot = i;
+    if (slot < 0) return;
+    const size_t end = g_write.load();
+    const size_t begin = end > kMaxSamples ? end - kMaxSamples : 0;
+    std::map<std::string, int> chains;
+    int total = 0;
+    for (size_t i = begin; i < end; i++) {
+        const Sample& sm = g_samples[i & (kMaxSamples - 1)];
+        if (sm.slot != slot) continue;
+        total++;
+        std::string chain;
+        int found = 0;
+        for (int d = 0; d < sm.depth && found < 10; d++) {
+            const uintptr_t a = d == 0 ? sm.pc[0] : sm.pc[d] - 4;
+            const Where x = Locate(a);
+            if (x.kind != 0) continue;
+            chain += (found ? " < " : "") + x.label;
+            found++;
+        }
+        if (chain.empty()) chain = "(outside the game's code: " + Locate(sm.pc[0] & ~uintptr_t(63)).label + ")";
+        chains[chain]++;
+    }
+    std::vector<std::pair<int, std::string>> v;
+    for (auto& [k, c] : chains) v.push_back({c, k});
+    std::sort(v.rbegin(), v.rend());
+    LOGI(kTag, "call chains of '%s' (%s): %d samples", name.c_str(), why.c_str(), total);
+    for (size_t i = 0; i < v.size() && i < 8; i++)
+        LOGI(kTag, "  %4.1f%% %s", 100.0 * v[i].first / std::max(1, total), v[i].second.c_str());
 }
 
 void StartReporter() {
@@ -375,6 +424,7 @@ void StartReporter() {
         for (int i = 1;; i++) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             ReportSlowFrames();
+            ReportChains();
             if (i % 10 == 0) {
                 Report();
                 if (auto hook = g_report_hook.load()) hook();
@@ -406,10 +456,273 @@ void StartTimer(ThreadSlot& t) {
 
 bool Enabled() { return g_enabled.load(); }
 
-void NoteSlowFrame(int64_t from_ns, int64_t to_ns, double ms, const char* what) {
+void RequestChains(const char* thread_name, const char* why) {
+    if (!g_enabled.load()) return;
+    std::lock_guard<std::mutex> lk(g_chain_mutex);
+    g_chain_thread = thread_name ? thread_name : "";
+    g_chain_why = why ? why : "";
+}
+
+void NoteSlowFrame(int64_t from_ns, int64_t to_ns, double ms, const char* what, const char* sched) {
     if (!g_enabled.load()) return;
     std::lock_guard<std::mutex> lk(g_slow_mutex);
-    if (g_slow.size() < 32) g_slow.push_back({from_ns, to_ns, ms, what});
+    if (g_slow.size() < 32) g_slow.push_back({from_ns, to_ns, ms, what, sched ? sched : ""});
+}
+
+namespace {
+// ---- scheduling (SchedFrame) ----
+// The frame-critical threads' scheduler counters (/proc/self/task/<tid>/schedstat: time on a CPU, time ready
+// but waiting for one), read at every frame's end. A slow frame in which no thread used the CPU (the game's
+// graphics thread waiting for its three command-recording threads, which neither ran nor waited in anything
+// tracked: Thor 15:48 and 16:01 logs) shows whether they were ready to run but got no CPU, or slept.
+// Time each registered thread spent in waits, by kind (NoteWait): written by the thread itself, read at frame
+// ends. Kinds are string literals; a few per thread.
+constexpr int kWaitKinds = 10;
+struct WaitTotals {
+    std::atomic<const char*> kind[kWaitKinds] = {};
+    std::atomic<uint64_t> ns[kWaitKinds] = {};
+    std::atomic<uint32_t> count[kWaitKinds] = {};
+    // A wait in progress (NoteWaitStart): counted only when it ends, so a frame's end that falls inside it
+    // credits it the part so far (and the end takes that part back off).
+    std::atomic<int64_t> cur_start{0};
+    std::atomic<const char*> cur_kind{nullptr};
+};
+WaitTotals g_waits[kMaxThreads];
+thread_local int t_wait_slot = -2;  // -2 unknown, -1 not registered
+thread_local int t_wait_tid = 0;
+
+struct SchedWatch {
+    int tid = 0;
+    int fd = -1;
+    bool watched = false;
+    bool primed = false;
+    uint64_t run = 0, wait = 0;  // ns, at the previous frame's end
+    uint64_t waited[kWaitKinds] = {};
+    uint32_t waits[kWaitKinds] = {};
+    int64_t credit_start = 0;  // the in-progress wait credited at the previous frame end, and how much
+    int64_t credit_ns = 0;
+    const char* credit_kind = nullptr;
+    char name[32] = {};
+};
+SchedWatch g_sched[kMaxThreads];
+
+bool SchedWatchedName(const char* n) {
+    static const char* const kNames[] = {"MainThread", "HighGraphics", "MTR_", "render", "dsr-record",
+                                         "AsyncFileLoad"};
+    for (const char* k : kNames)
+        if (strncmp(n, k, strlen(k)) == 0) return true;
+    return false;
+}
+
+bool ReadSchedstat(int fd, uint64_t* run, uint64_t* wait) {
+    char b[128];
+    const ssize_t r = pread(fd, b, sizeof(b) - 1, 0);
+    if (r <= 0) return false;
+    b[r] = 0;
+    unsigned long long a = 0, c = 0;
+    if (sscanf(b, "%llu %llu", &a, &c) != 2) return false;
+    *run = a;
+    *wait = c;
+    return true;
+}
+
+// The thread's state letter (R running or ready, S sleeping, D uninterruptible) and the CPU it last ran on.
+void ReadState(int tid, char* state, int* cpu) {
+    *state = '?';
+    *cpu = -1;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char b[1024];
+    const ssize_t r = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (r <= 0) return;
+    b[r] = 0;
+    const char* p = strrchr(b, ')');
+    if (!p || p[1] != ' ') return;
+    p += 2;
+    *state = *p;
+    // Fields after the name start at 3 (state); the CPU is field 39.
+    for (int field = 3; field < 39 && p; field++) {
+        p = strchr(p, ' ');
+        if (p) p++;
+    }
+    if (p) *cpu = atoi(p);
+}
+}  // namespace
+
+namespace {
+int WaitSlot() {
+    if (!t_wait_tid) t_wait_tid = Gettid();
+    int slot = t_wait_slot;
+    if (slot == -2 || (slot >= 0 && g_slots[slot].tid.load(std::memory_order_relaxed) != t_wait_tid))
+        t_wait_slot = slot = SlotOf(t_wait_tid);
+    if (slot < 0) t_wait_slot = -2;
+    return slot;
+}
+}  // namespace
+
+void NoteWaitStart(const char* kind) {
+    if (!g_enabled.load(std::memory_order_relaxed)) return;
+    const int slot = WaitSlot();
+    if (slot < 0) return;
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    g_waits[slot].cur_kind.store(kind, std::memory_order_relaxed);
+    g_waits[slot].cur_start.store(int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec, std::memory_order_release);
+}
+
+void NoteWait(const char* kind, int64_t ns) {
+    if (g_enabled.load(std::memory_order_relaxed)) {
+        const int slot = WaitSlot();
+        if (slot >= 0) g_waits[slot].cur_start.store(0, std::memory_order_release);
+    }
+    if (ns <= 0 || !g_enabled.load(std::memory_order_relaxed)) return;
+    const int slot = WaitSlot();
+    if (slot < 0) return;
+    WaitTotals& wt = g_waits[slot];
+    for (int k = 0; k < kWaitKinds; k++) {
+        const char* cur = wt.kind[k].load(std::memory_order_relaxed);
+        if (!cur) {
+            wt.ns[k].fetch_add(uint64_t(ns), std::memory_order_relaxed);
+            wt.count[k].fetch_add(1, std::memory_order_relaxed);
+            wt.kind[k].store(kind, std::memory_order_release);
+            return;
+        }
+        if (cur == kind || strcmp(cur, kind) == 0) {
+            wt.ns[k].fetch_add(uint64_t(ns), std::memory_order_relaxed);
+            wt.count[k].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+std::string SchedFrame(bool slow) {
+    std::string out;
+#ifdef __linux__
+    if (!g_enabled.load(std::memory_order_relaxed)) return out;
+    static int64_t prev_ns = 0;
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const int64_t now_ns = int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+    const int64_t window = prev_ns ? now_ns - prev_ns : 0;
+    prev_ns = now_ns;
+    const int n = g_nslots.load(std::memory_order_acquire);
+    for (int i = 0; i < n; i++) {
+        SchedWatch& w = g_sched[i];
+        const int tid = g_slots[i].tid.load(std::memory_order_relaxed);
+        if (w.tid != tid) {
+            if (w.fd >= 0) close(w.fd);
+            w = SchedWatch{};
+            w.tid = tid;
+            // The thread's own name (guest threads may be named after they start), else the profiler's.
+            char path[64];
+            snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+            const int cf = open(path, O_RDONLY | O_CLOEXEC);
+            if (cf >= 0) {
+                const ssize_t r = read(cf, w.name, sizeof(w.name) - 1);
+                close(cf);
+                if (r > 0) w.name[r - (w.name[r - 1] == '\n' ? 1 : 0)] = 0;
+            }
+            if (!w.name[0] || !strcmp(w.name, "guest")) snprintf(w.name, sizeof(w.name), "%s", g_slots[i].name);
+            w.watched = SchedWatchedName(w.name) || SchedWatchedName(g_slots[i].name);
+            if (w.watched) {
+                snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", tid);
+                w.fd = open(path, O_RDONLY | O_CLOEXEC);
+                if (w.fd < 0) w.watched = false;
+            }
+        }
+        if (!w.watched) continue;
+        uint64_t run, wait;
+        if (!ReadSchedstat(w.fd, &run, &wait)) {
+            close(w.fd);
+            w.fd = -1;
+            w.watched = false;
+            continue;
+        }
+        const bool had = w.primed;
+        const uint64_t drun = run - w.run, dwait = wait - w.wait;
+        w.run = run;
+        w.wait = wait;
+        w.primed = true;
+        // Its waits since the previous frame's end, by kind (the longest few).
+        struct K {
+            const char* kind;
+            uint64_t ns;
+            uint32_t n;
+        } ks[kWaitKinds];
+        int nk = 0;
+        uint64_t waited_all = 0;
+        WaitTotals& wt = g_waits[i];
+        const int64_t cur_start = wt.cur_start.load(std::memory_order_acquire);
+        const char* cur_kind = wt.cur_kind.load(std::memory_order_relaxed);
+        // The wait credited last time has ended (counted in full now): its credited part comes off its kind.
+        int64_t take_back = 0;
+        const char* take_kind = nullptr;
+        if (w.credit_start && w.credit_start != cur_start) {
+            take_back = w.credit_ns;
+            take_kind = w.credit_kind;
+            w.credit_start = 0;
+            w.credit_ns = 0;
+        }
+        for (int k = 0; k < kWaitKinds; k++) {
+            const char* kind = wt.kind[k].load(std::memory_order_acquire);
+            if (!kind) break;
+            const uint64_t ns = wt.ns[k].load(std::memory_order_relaxed);
+            const uint32_t c = wt.count[k].load(std::memory_order_relaxed);
+            int64_t d = int64_t(ns - w.waited[k]);
+            const uint32_t dc = c - w.waits[k];
+            w.waited[k] = ns;
+            w.waits[k] = c;
+            if (take_kind && (kind == take_kind || !strcmp(kind, take_kind))) {
+                d = std::max<int64_t>(0, d - take_back);
+                take_kind = nullptr;
+            }
+            if (dc) ks[nk++] = {kind, uint64_t(d), dc};
+            waited_all += uint64_t(d);
+        }
+        // A wait still going on: the part of it in this window.
+        if (cur_start && cur_kind && window > 0) {
+            const int64_t from = std::max(cur_start, now_ns - window);
+            const int64_t part = std::max<int64_t>(0, now_ns - from);
+            if (w.credit_start != cur_start) {
+                w.credit_start = cur_start;
+                w.credit_ns = 0;
+                w.credit_kind = cur_kind;
+            }
+            w.credit_ns += part;
+            if (part > 0 && nk < kWaitKinds) {
+                ks[nk++] = {cur_kind, uint64_t(part), 0};
+                waited_all += uint64_t(part);
+            }
+        }
+        if (!slow || !had) continue;
+        char st;
+        int cpu;
+        ReadState(tid, &st, &cpu);
+        char b[512];
+        int len = snprintf(b, sizeof(b), "%s%s ran %.1f ms, ready but waiting for a CPU %.1f ms, now %c on CPU %d",
+                           out.empty() ? "" : " | ", w.name, drun / 1e6, dwait / 1e6, st, cpu);
+        if (nk) {
+            std::sort(ks, ks + nk, [](const K& a, const K& c) { return a.ns > c.ns; });
+            len += snprintf(b + len, sizeof(b) - len, "; waited %.1f ms in:", waited_all / 1e6);
+            for (int k = 0; k < nk && k < 4 && len < int(sizeof(b)) - 64; k++)
+                len += ks[k].n ? snprintf(b + len, sizeof(b) - len, "%s %s %.1f ms (x%u)", k ? "," : "", ks[k].kind,
+                                          ks[k].ns / 1e6, ks[k].n)
+                               : snprintf(b + len, sizeof(b) - len, "%s %s %.1f ms (still waiting)", k ? "," : "",
+                                          ks[k].kind, ks[k].ns / 1e6);
+        }
+        // What is left of the window: asleep in something no wait above covers (a lock or wait of ours).
+        const int64_t rest = window - int64_t(drun) - int64_t(dwait) - int64_t(waited_all);
+        if (window > 0 && rest > 2'000'000 && len < int(sizeof(b)) - 48)
+            snprintf(b + len, sizeof(b) - len, "; asleep otherwise %.1f ms", rest / 1e6);
+        out += b;
+    }
+#else
+    (void)slow;
+#endif
+    return out;
 }
 
 void NoteBlockedSpan(const char* who, const char* what, uintptr_t where, int64_t from_ns, int64_t to_ns) {

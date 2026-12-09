@@ -315,7 +315,89 @@ int BcDecodedBytes(BcKind k) {
     }
 }
 
+// One block into `px` (16 texels, `bpp` bytes each, packed): the per-kind decoders write straight into it, and
+// BC4 / BC5 values are narrowed to bytes 16 at a time (NEON on ARM64: the loops below vectorise).
+static inline void DecodeBlock(BcKind k, const uint8_t* b, uint8_t* px) {
+    switch (k) {
+        case BcKind::BC1: ColorBlock(b, reinterpret_cast<uint8_t(*)[4]>(px), false); break;
+        case BcKind::BC2: {
+            ColorBlock(b + 8, reinterpret_cast<uint8_t(*)[4]>(px), true);
+            for (int i = 0; i < 16; i++) px[i * 4 + 3] = uint8_t(((b[i / 2] >> (4 * (i & 1))) & 15) * 17);
+            break;
+        }
+        case BcKind::BC3: {
+            int a[16];
+            ChannelBlock(b, a, false);
+            ColorBlock(b + 8, reinterpret_cast<uint8_t(*)[4]>(px), true);
+            for (int i = 0; i < 16; i++) px[i * 4 + 3] = uint8_t(a[i]);
+            break;
+        }
+        case BcKind::BC4U:
+        case BcKind::BC4S: {
+            int v[16];
+            ChannelBlock(b, v, k == BcKind::BC4S);
+            for (int i = 0; i < 16; i++) px[i] = uint8_t(v[i]);
+            break;
+        }
+        case BcKind::BC5U:
+        case BcKind::BC5S: {
+            int x[16], y[16];
+            ChannelBlock(b, x, k == BcKind::BC5S);
+            ChannelBlock(b + 8, y, k == BcKind::BC5S);
+            for (int i = 0; i < 16; i++) {
+                px[i * 2] = uint8_t(x[i]);
+                px[i * 2 + 1] = uint8_t(y[i]);
+            }
+            break;
+        }
+        case BcKind::BC6H_U:
+        case BcKind::BC6H_S: Bc6Block(b, k == BcKind::BC6H_S, reinterpret_cast<uint8_t(*)[8]>(px)); break;
+        default: Bc7Block(b, reinterpret_cast<uint8_t(*)[4]>(px)); break;
+    }
+}
+
+// Blocks wholly inside the image (all but the right and bottom edges of odd-sized levels) go to the output a row
+// of 4 texels at a time (one 16- or 32-byte copy each); only edge blocks are cropped texel by texel. Before, every
+// block went through a zeroed 16 x 8-byte buffer and a copy per texel.
 void BcDecode(BcKind k, const uint8_t* blocks, int blocks_x, int blocks_y, uint8_t* out, int width, int height) {
+    const int bpp = BcDecodedBytes(k);
+    const int block_bytes = (k == BcKind::BC1 || k == BcKind::BC4U || k == BcKind::BC4S) ? 8 : 16;
+    const size_t row = size_t(width) * size_t(bpp);
+    const size_t brow = size_t(4 * bpp);
+    alignas(16) uint8_t px[16 * 8];
+    const int full_x = std::min(blocks_x, width / 4), full_y = std::min(blocks_y, height / 4);
+    for (int by = 0; by < blocks_y; by++) {
+        const uint8_t* b = blocks + size_t(by) * size_t(blocks_x) * size_t(block_bytes);
+        uint8_t* dst_row = out + size_t(by) * 4 * row;
+        for (int bx = 0; bx < blocks_x; bx++, b += block_bytes) {
+            DecodeBlock(k, b, px);
+            uint8_t* dst = dst_row + size_t(bx) * brow;
+            if (bx < full_x && by < full_y) {
+                switch (brow) {  // constant sizes: plain vector stores
+                    case 4:
+                        for (int y = 0; y < 4; y++) memcpy(dst + y * row, px + y * 4, 4);
+                        break;
+                    case 8:
+                        for (int y = 0; y < 4; y++) memcpy(dst + y * row, px + y * 8, 8);
+                        break;
+                    case 16:
+                        for (int y = 0; y < 4; y++) memcpy(dst + y * row, px + y * 16, 16);
+                        break;
+                    default:
+                        for (int y = 0; y < 4; y++) memcpy(dst + y * row, px + y * 32, 32);
+                        break;
+                }
+                continue;
+            }
+            for (int y = 0; y < 4 && by * 4 + y < height; y++)
+                for (int x = 0; x < 4 && bx * 4 + x < width; x++)
+                    memcpy(dst + y * row + size_t(x) * bpp, px + (y * 4 + x) * bpp, size_t(bpp));
+        }
+    }
+}
+
+// The decoder before the row copies (kept for the tests, which compare the two).
+void BcDecodeReference(BcKind k, const uint8_t* blocks, int blocks_x, int blocks_y, uint8_t* out, int width, int height) {
     const int bpp = BcDecodedBytes(k);
     const int block_bytes = (k == BcKind::BC1 || k == BcKind::BC4U || k == BcKind::BC4S) ? 8 : 16;
     const size_t row = size_t(width) * size_t(bpp);

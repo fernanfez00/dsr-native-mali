@@ -16,6 +16,15 @@
 
 namespace dsr::hle::nvn {
 
+// The settings menu's "Restart renderer": the Vulkan renderer is replaced by a new one before the next command
+// list, as after a lost GPU (textures and geometry load again from game memory). Android only; elsewhere nothing.
+void RequestRendererRestart();
+
+// Controls > Controller > Button icons: `patch` (tools/button_icons: the chosen set's BC3 blocks at their offsets)
+// is laid over the game's icon atlas (font DSFont24_1000, 684x684 BC3, 10 levels) when it is uploaded; empty: the
+// game's own icons. Images already made from it are uploaded again. Android only.
+void SetButtonIcons(std::vector<uint8_t> patch);
+
 // A texture as seen at record time: its description plus the address of its storage. Images on the
 // host GPU are keyed by storage address, so two NVN texture objects over the same memory share one.
 struct TexRef {
@@ -165,6 +174,11 @@ public:
     virtual void Execute(const CmdList& cmds) = 0;
     // Show the window texture (null ref: nothing rendered yet).
     virtual void Present(const TexRef& texture) = 0;
+    // Before Present, on the render thread: when the game's frame started and when it presented (steady ns), for
+    // the late-frame diagnostics.
+    // frame_slot_ns: the display refresh the frame limiter paced the frame on (0: not on the grid), read on the game
+    // thread with the frame start (the render thread runs up to two frames behind).
+    virtual void NoteGamePresent(int64_t /*frame_start_ns*/, int64_t /*present_ns*/, int64_t /*frame_slot_ns*/) {}
     virtual const char* Name() const = 0;
     // Diagnostics: capture a frame `delay_s` seconds from now (e.g. during a video). Thread-safe.
     virtual void RequestCapture(int /*delay_s*/) {}
@@ -205,6 +219,8 @@ bool GuestRangeValidSlow(uint64_t addr, size_t size, GuestRangeCache* cache);
 // pools created / destroyed, cache entries replaced by another pool's.
 void TakeGuestRangeStats(uint64_t* slow, uint64_t* outside, size_t* pools, size_t* blocks, uint64_t* added,
                          uint64_t* removed, uint64_t* evicted);
+// Cached entries carried over / dropped when pools were destroyed (only those overlapping them are dropped).
+void TakeGuestRangeKeepStats(uint64_t* kept, uint64_t* dropped);
 GuestRangeCache* NewGuestRangeCache();
 inline bool GuestRangeValid(uint64_t addr, size_t size) {
     static thread_local GuestRangeCache* cache = nullptr;

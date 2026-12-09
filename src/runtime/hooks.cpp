@@ -26,6 +26,7 @@
 #include "hle/os/os.h"
 #include <atomic>
 
+#include "runtime/builtin_cheats.h"
 #include "runtime/runtime.h"
 
 namespace dsr {
@@ -207,6 +208,79 @@ void ApplyGrazeFix(Runtime& rt, float* graze) {
     }
     g_graze = graze;
     LOGI("hooks", "sprint frame-rate fix: the wall check and its slow-down follow the time step");
+}
+
+// Camera pitch ease (issue #117: the camera snaps when the stick is pushed diagonally at 60 fps). Every update the
+// camera's pitch (+0x140) moves toward its target by a fixed fraction, +0x238 (0.06: both camera constructors set
+// it, nothing changes it): pitch += (target - pitch) * 0.06, with no time step, so at 60 fps it closed the gap twice
+// as fast per second as the game meant (at 30), and the vertical part of a diagonal push jumped into place. The
+// fraction now comes from the scratch page, set every frame to 1 - (1 - 0.06)^(30 step): the same ease per second at
+// every frame rate (exactly the game's at 30). Two places (the pitch rising and falling), the same code in 1.0.0 and
+// 1.0.3: 
+//   ldr s3,[x20,#0x238] / fmul s3,s3,s0 / fadd s0,s2,s3        -> adrp x8,scratch / ldr s3,[x8,#lo] / fmadd s0,s3,s0,s2
+//     (x8 is set again two instructions later)
+//   ldr s3,[x20,#0x238] / csel x10,x8,x10,mi / ldr s0,[x10] / fsub s0,s0,s2 / fmul s3,s0,s3 / fadd s0,s2,s3
+//                       -> csel / ldr s0,[x10] / adrp x10,scratch / ldr s3,[x10,#lo] / fsub / fmadd s0,s0,s3,s2
+//     (x10 only held the address just loaded from; the loads leave the flags the csel uses alone)
+struct CameraEaseFix {
+    const char* build_id;
+    uint64_t rise, fall;
+};
+const CameraEaseFix kCameraEaseFixes[] = {
+    {"5a797a3a", 0xb16cc, 0xb2268},
+    {"6569410c", 0xaf064, 0xaf0d8},
+    {"df3766a2", 0xaf064, 0xaf0d8},
+};
+float* g_camera_ease = nullptr;
+constexpr float kCameraEase = 0.06f;
+
+void SetCameraEase(float step) {
+    if (!g_camera_ease || !(step > 0.0f)) return;
+    *g_camera_ease = 1.0f - std::pow(1.0f - kCameraEase, 30.0f * step);
+}
+
+void ApplyCameraEaseFix(Runtime& rt, float* ease) {
+    const CameraEaseFix* f = nullptr;
+    for (const CameraEaseFix& c : kCameraEaseFixes)
+        if (rt.main_nso.build_id_hex.rfind(c.build_id, 0) == 0) f = &c;
+    if (!f) return;
+    const uintptr_t at = reinterpret_cast<uintptr_t>(ease);
+    const uint32_t lo = uint32_t(at & 0xfff);
+    auto ldr_s3 = [&](int base) { return 0xBD400000u | ((lo / 4) << 10) | (uint32_t(base) << 5) | 3u; };
+    struct P { uint64_t at; uint32_t from, to; };
+    const std::vector<P> p = {
+        {f->rise, 0xBD423A83, rt.main.EncodeAdrp(f->rise, 8, at)},
+        {f->rise + 4, 0x1E200863, ldr_s3(8)},
+        {f->rise + 8, 0x1E232840, 0x1F000860},  // fmadd s0, s3, s0, s2
+        {f->fall, 0xBD423A83, 0x9A8A410A},       // csel x10, x8, x10, mi
+        {f->fall + 4, 0x9A8A410A, 0xBD400140},   // ldr s0, [x10]
+        {f->fall + 8, 0xBD400140, rt.main.EncodeAdrp(f->fall + 8, 10, at)},
+        {f->fall + 12, 0x1E223800, ldr_s3(10)},
+        {f->fall + 16, 0x1E230803, 0x1E223800},  // fsub s0, s0, s2
+        {f->fall + 20, 0x1E232840, 0x1F030800},  // fmadd s0, s0, s3, s2
+    };
+    for (const P& x : p) {
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(rt.main.base() + x.at);
+        if (*w != x.from) {
+            LOGW("hooks", "camera ease fix not applied: main+0x%lx is %08x, expected %08x", (unsigned long)x.at, *w,
+                 x.from);
+            return;
+        }
+    }
+    *ease = kCameraEase;
+    std::string err;
+    size_t done = 0;
+    for (const P& x : p) {
+        if (!rt.main.PatchInstruction(x.at, x.from, x.to, &err)) break;
+        ++done;
+    }
+    if (done != p.size()) {
+        for (size_t i = done; i-- > 0;) rt.main.PatchInstruction(p[i].at, p[i].to, p[i].from, &err);
+        LOGW("hooks", "camera ease fix not applied (%s)", err.c_str());
+        return;
+    }
+    g_camera_ease = ease;
+    LOGI("hooks", "camera ease fix: the camera's pitch eases toward its aim at the same speed at every frame rate");
 }
 
 // Performance mode: low-quality effects, 1024x1024 shadow maps (see GameBuild); the menu also sets render scale 0.75.
@@ -561,6 +635,55 @@ void ApplyFxClusterFix(Runtime& rt) {
     LOGI("hooks", "effect cluster fix: effects with more than 384 pieces are drawn in part instead of overwriting memory");
 }
 
+// Lost file requests (issue #134 stuck loading screen; likely #85 missing ground and walls). Each frame the main
+// thread pops finished reads off the file request queues (loop at main+0x1a98ac) and hands each to main+0x1a892c,
+// which starts the request's deserialisation (vtable +0x38) and asks whether it is still running (vtable +0x48,
+// main+0x19d590). If it is, 0x1a892c returns without marking the request done (status stays 2). The caller then asks
+// +0x48 a second time and puts the request back on its queue only if that answer is "still running" too. When the
+// background job finishes between the two questions, the first says "running" (no status 4) and the second "done"
+// (no requeue): the request is dropped at status 2, off every queue, and the resource that waits for status 4 never
+// loads. The #134 probe found exactly that: 11 collision pieces of m10_01_00_00 whose requests sat at status 2, job
+// state 2 (finished), with all queues empty, for over two minutes. The second question is replaced by a look at what
+// 0x1a892c did: a request still at status 2 goes back on the queue (next frame it is popped again, +0x48 now says
+// "done" and it is marked 4), anything else does not, as before.
+//   0x1a994c: ldr x8,[x0] / ldr x8,[x8,#0x48] / blr x8 / tbz w0,#0,0x1a99e4
+//          -> ldrb w8,[x0,#0x38] / cmp w8,#2 / b.ne 0x1a99e4 / b 0x1a9af0
+//   0x1a9a64: ldr x8,[x0] / ldr x8,[x8,#0x48] / blr x8 / tbnz w0,#0,0x1a9af0
+//          -> ldrb w8,[x0,#0x38] / cmp w8,#2 / b.eq 0x1a9af0 / nop
+// Same code and addresses in game builds df3766a2 and 6569410c (1.0.3); 1.0.0 (5a797a3a) has the same code
+// 0x797c further on (0x1b12c8 and 0x1b13e0), with the same branch distances, so the same words.
+void ApplyFileRequestFix(Runtime& rt) {
+    struct Build { const char* id; int64_t shift; };
+    const Build builds[] = {{"df3766a2", 0}, {"6569410c", 0}, {"5a797a3a", 0x797c}};
+    const Build* bd = nullptr;
+    for (const Build& x : builds)
+        if (rt.main_nso.build_id_hex.rfind(x.id, 0) == 0) bd = &x;
+    if (!bd) return;
+    struct W { uint64_t at; uint32_t from, to; };
+    const W words[] = {
+        {0x1a994c, 0xF9400008, 0x3940E008}, {0x1a9950, 0xF9402508, 0x7100091F},
+        {0x1a9954, 0xD63F0100, 0x54000481}, {0x1a9958, 0x36000460, 0x14000066},
+        {0x1a9a64, 0xF9400008, 0x3940E008}, {0x1a9a68, 0xF9402508, 0x7100091F},
+        {0x1a9a6c, 0xD63F0100, 0x54000420}, {0x1a9a70, 0x37000400, kNop},
+    };
+    for (const W& w : words) {
+        const uint32_t* at = reinterpret_cast<const uint32_t*>(rt.main.base() + w.at + bd->shift);
+        if (!rt.main.Contains(reinterpret_cast<uintptr_t>(at)) || *at != w.from) {
+            LOGW("hooks", "file request fix not applied: main+0x%llx is not as expected",
+                 (unsigned long long)(w.at + bd->shift));
+            return;
+        }
+    }
+    std::string err;
+    for (const W& w : words)
+        if (!rt.main.PatchInstruction(w.at + bd->shift, w.from, w.to, &err)) {
+            LOGW("hooks", "file request fix: %s", err.c_str());
+            return;
+        }
+    LOGI("hooks", "file request fix: a map file whose processing finishes at the wrong moment is no longer dropped "
+                  "(stuck loading screens, missing ground and walls)");
+}
+
 void SkipIntroLogos(Runtime& rt, const GameBuild& b) {
     const LogoSkip* p = nullptr;
     for (const LogoSkip& l : kLogoSkips)
@@ -600,7 +723,12 @@ std::atomic<float> g_present_slack_ms{0.0f};  // ReportPresentSlack: smoothed, m
 constexpr double kPacingSlackMs = 1.5;
 std::atomic<int64_t> g_present_slack_at{0};   // steady_clock ns of the last report
 std::atomic<int64_t> g_refresh_last{0}, g_refresh_period{0};  // ReportDisplayRefresh
-std::atomic<int64_t> g_limiter_paced_at{0};  // steady_clock ns of the last frame the limiter paced (LimiterPacedRecently)
+std::atomic<int64_t> g_limiter_paced_at{0};
+std::atomic<int64_t> g_frame_start_ns{0};  // LastFrameStartNs
+std::atomic<int64_t> g_frame_slot_ns{0};   // LastFrameSlotNs: the refresh the frame was paced on (0: not on the grid)
+std::atomic<bool> g_pacing_hold{false};    // SetPacingHold
+std::atomic<int> g_phase_nudge_us{0};      // NudgePacingPhase, applied by the next paced frame
+std::atomic<int> g_thermal_cap{0};         // SetThermalStatus: the highest rate fps = auto may use (0 = none)  // steady_clock ns of the last frame the limiter paced (LimiterPacedRecently)
 std::atomic<uint64_t> g_lim_grid{0}, g_lim_other{0}, g_lim_slept{0}, g_lim_sleep_ns{0}, g_lim_missed{0},
     g_lim_resync{0};
 std::atomic<int64_t> g_lim_phase_us{0}, g_lim_slack_sum_us{0}, g_lim_miss_sum_us{0};
@@ -675,6 +803,7 @@ void DynamicStep(double work_ms) {
 // tick (1.0.0: this+0x310). Then the game's time step is set to the period that actually passed, and the
 // frame-skip state (1.0.0: this+0x31d/0x31e/0x320) is kept clear.
 void FrameLimiter(uint8_t* self, int /*fps*/) {
+    cheats::builtin::Tick();  // the game's main thread, once a frame
     const Runtime& rt = GetRuntime();
     const GameBuild& b = *g_build;
     if (b.limiter_global ? *reinterpret_cast<const int32_t*>(rt.main.base() + b.limiter_global) != 0
@@ -704,13 +833,26 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
             window_start = tn;
             in_window = 0;
         }
-        if (work_ms > 25.0 && work_ms < 2000.0 && in_window++ < 20) {
+        const bool slow = work_ms > 25.0 && work_ms < 2000.0 && in_window < 20;
+        // Scheduler counters of the frame-critical threads, every frame (a slow one logs what they did in it).
+        const std::string sched = profiler::SchedFrame(slow);
+        if (slow) {
+            in_window++;
             LOGI("hooks", "slow frame: %.1f ms from one frame's start to the next (the cap allows %.1f)", work_ms,
                  1000.0 / fps);
-            profiler::NoteSlowFrame(last.time_since_epoch().count(), tn, work_ms);
+            profiler::NoteSlowFrame(last.time_since_epoch().count(), tn, work_ms, "slow frame", sched.c_str());
         }
     }
-    if (last.time_since_epoch().count() != 0) {
+    if (!rt.config.mailbox_pacing) {
+        // Frame pacing: classic (mailbox_pacing 0): as in v0.5.0. Each frame starts a period after the previous
+        // one began (after the sleep), nothing follows the display's refreshes, and the present keeps its own
+        // 60 fps pace (QueuePresentTexture).
+        if (last.time_since_epoch().count() != 0 && now < last + period) {
+            std::this_thread::sleep_until(last + period);
+            now = clock::now();
+        }
+        deadline = now;
+    } else if (last.time_since_epoch().count() != 0) {
         // present_mode mailbox pacing: frames start on the display's refresh grid (one refresh apart at the cap,
         // so the rate is the screen's exactly: 59.8 Hz on a Thor, where a 60.0 fps schedule drifted against it)
         // plus a phase. Frames ready long before their slot waited there (input read that much earlier), late ones
@@ -720,27 +862,56 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
         const int64_t vs = g_refresh_last.load(std::memory_order_acquire), vp = g_refresh_period.load(std::memory_order_relaxed);
         static int64_t grid = 0;  // the refresh the previous frame started on
         static double phase_ms = 0;
-        if (vp > 0 && tn - vs < 8 * vp && tn - g_present_slack_at.load(std::memory_order_relaxed) < 500'000'000) {
-            const int64_t spacing = std::max<int64_t>(1, std::llround(double(period.count()) / double(vp)));
+        // Only where the frame period is a whole number of refreshes (within 3%): 60 fps on 60 or 120 Hz, 30 on 60
+        // or 90. Otherwise the grid's rounding changed the frame rate itself (60 fps on a 90 Hz screen became 45,
+        // on 144 Hz 72) and the plain limiter below paces instead.
+        const double per_refresh = vp > 0 ? double(period.count()) / double(vp) : 0.0;
+        const bool grid_ok = per_refresh >= 0.97 && std::fabs(per_refresh - std::round(per_refresh)) <= 0.03 * std::round(per_refresh);
+        {
+            static bool logged_mismatch = false;
+            if (vp > 0 && !grid_ok && !logged_mismatch && tn - g_present_slack_at.load(std::memory_order_relaxed) < 500'000'000) {
+                logged_mismatch = true;
+                LOGI("hooks", "frame pacing: %d fps does not divide into the screen's %.1f Hz: the plain frame limiter "
+                     "paces (a frame rate that divides it, e.g. %d, paces with the screen)", fps, 1e9 / double(vp),
+                     int(std::lround(1e9 / double(vp) / std::max(1.0, std::ceil(per_refresh)))));
+            }
+        }
+        if (grid_ok && tn - vs < 8 * vp && tn - g_present_slack_at.load(std::memory_order_relaxed) < 500'000'000) {
+            const int64_t spacing = std::max<int64_t>(1, std::llround(per_refresh));
             auto on_grid = [&](int64_t t) { return vs + (t > vs ? (t - vs + vp - 1) / vp : 0) * vp; };
             int64_t next = grid ? on_grid(grid + spacing * vp - vp / 2) : 0;
             if (!next || next < tn - 4 * vp) {  // first frame, or after a stall: from now
                 next = on_grid(tn);
                 g_lim_resync.fetch_add(1, std::memory_order_relaxed);
             }
-            phase_ms += std::clamp((g_present_slack_ms.load(std::memory_order_relaxed) - kPacingSlackMs) * 0.15, -0.5, 0.5);
+            if (g_pacing_hold.load(std::memory_order_relaxed)) {
+                // Frames held to their refresh (30 fps in FIFO): each frame starts on its refresh, phase fixed at 0,
+                // so the refreshes frames are held to (this slot plus a learned latency) form a schedule that never
+                // moves against them. Steered by the held frames' margins, the phase cycled through 0-33 ms and
+                // frames landed a refresh early or late in turn (Thor 15:19 log).
+                phase_ms = 0;
+                g_phase_nudge_us.store(0, std::memory_order_relaxed);
+            } else {
+                phase_ms += std::clamp((g_present_slack_ms.load(std::memory_order_relaxed) - kPacingSlackMs) * 0.15, -0.5, 0.5);
+                phase_ms += g_phase_nudge_us.exchange(0, std::memory_order_relaxed) / 1000.0;
+            }
             // The phase stays within one refresh: a refresh more of it is the next refresh with none (the slot chain
             // follows the frames, so a frame a refresh later is just as early for its slot). Wrapped with the grid
-            // moved the other way, the deadline does not jump.
-            const double vp_ms = double(vp) / 1e6;
+            // moved the other way, the deadline does not jump. With frames held to their refresh (SetPacingHold) the
+            // refresh a frame is held to follows its slot, so the phase stays within the frame's whole period
+            // instead: wrapping at one refresh moved the frames a refresh against their held refreshes (Thor 14:58
+            // log: the phase went 13 -> 2 -> 9 ms, 14-36 frames a 10 s a refresh early and as many late).
+            const double vp_ms = double(vp) / 1e6 * (g_pacing_hold.load(std::memory_order_relaxed) ? double(spacing) : 1.0);
+            const int64_t wrap_ns = int64_t(std::llround(vp_ms * 1e6));
             if (phase_ms >= vp_ms) {
                 phase_ms -= vp_ms;
-                next += vp;
+                next += wrap_ns;
             } else if (phase_ms < 0) {
                 phase_ms += vp_ms;
-                next -= vp;
+                next -= wrap_ns;
             }
             grid = next;
+            g_frame_slot_ns.store(next, std::memory_order_relaxed);
             deadline = clock::time_point(std::chrono::nanoseconds(next + int64_t(phase_ms * 1e6)));
             g_lim_grid.fetch_add(1, std::memory_order_relaxed);
             g_limiter_paced_at.store(tn, std::memory_order_relaxed);
@@ -753,6 +924,8 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
             }
         } else {
             grid = 0;
+            g_frame_slot_ns.store(0, std::memory_order_relaxed);
+            g_phase_nudge_us.store(0, std::memory_order_relaxed);  // only the grid has a phase
             g_lim_other.fetch_add(1, std::memory_order_relaxed);
             deadline += period;
             // More than half a period behind (a hitch, a loading stall, a lower rate than before, the game held by
@@ -780,6 +953,7 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
         seconds = std::max(1.0, std::round(seconds / p)) * p;
     }
     last = now;
+    g_frame_start_ns.store(now.time_since_epoch().count(), std::memory_order_relaxed);
     // Up to 1/20 s per step (1/min_fps with fps = auto and min_fps 15): slower devices keep the game at normal speed
     // instead of slow motion.
     const double slowest = rt.config.dynamic_fps ? std::min(MinFps(), 20) : 20;
@@ -788,6 +962,7 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
     if (g_game_step) {
         *g_game_step = float(std::clamp(seconds, 1.0 / fastest, 1.0 / slowest));
         SetGrazeFactors(*g_game_step);
+        SetCameraEase(*g_game_step);
     }
     *reinterpret_cast<int64_t*>(self + b.last_tick) = hle::os::NowTicks();
     self[b.skip_active] = 0;
@@ -912,6 +1087,45 @@ bool LimiterPacedRecently() {
     return std::chrono::steady_clock::now().time_since_epoch().count() - g_limiter_paced_at.load(std::memory_order_relaxed) <
            100'000'000;
 }
+void NudgePacingPhase(double ms) {
+    g_phase_nudge_us.fetch_add(int(ms * 1000.0), std::memory_order_relaxed);
+    g_present_slack_ms.store(float(kPacingSlackMs), std::memory_order_relaxed);
+}
+void SetThermalStatus(int status) {
+    static int64_t below_since = 0;
+    static int last_status = -2;
+    const int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+    const int want = status >= 4 ? 20 : status >= 2 ? 30 : 0;
+    const int cur = g_thermal_cap.load(std::memory_order_relaxed);
+    int next = cur;
+    if (want && (!cur || want < cur)) {
+        next = want;  // hotter: at once
+        below_since = 0;
+    } else if (cur && want != cur) {  // cooler: after 30 s below
+        if (!below_since) below_since = now;
+        if (now - below_since >= 30'000'000'000) {
+            next = want;
+            below_since = 0;
+        }
+    } else {
+        below_since = 0;
+    }
+    if (status != last_status) {
+        static const char* kNames[] = {"none", "light", "moderate", "severe", "critical", "emergency", "shutdown"};
+        LOGI("hooks", "thermal status: %s", status >= 0 && status <= 6 ? kNames[status] : "unknown");
+        last_status = status;
+    }
+    if (next != cur) {
+        g_thermal_cap.store(next, std::memory_order_relaxed);
+        if (GetRuntime().config.dynamic_fps)
+            LOGI("hooks", "fps auto: %s", next ? (next == 20 ? "the phone is very hot: at most 20 fps"
+                                                             : "the phone is hot: at most 30 fps")
+                                               : "the phone has cooled down: the heat cap is lifted");
+    }
+}
+int64_t LastFrameStartNs() { return g_frame_start_ns.load(std::memory_order_relaxed); }
+int64_t LastFrameSlotNs() { return g_frame_slot_ns.load(std::memory_order_relaxed); }
+void SetPacingHold(bool on) { g_pacing_hold.store(on, std::memory_order_relaxed); }
 bool DisplayPacingActive() {
     return std::chrono::steady_clock::now().time_since_epoch().count() - g_present_slack_at.load(std::memory_order_relaxed) <
            500'000'000;
@@ -942,6 +1156,7 @@ void ReportPresentSlack(double ms) {
     g_present_slack_ms.store(fresh ? prev + 0.2f * (float(ms) - prev) : float(ms), std::memory_order_relaxed);
     g_present_slack_at.store(now, std::memory_order_relaxed);
 }
+float GpuFrameMs() { return g_gpu_frame_ms.load(std::memory_order_relaxed); }
 void ReportGpuFrameTime(double ms) {
     if (!(ms > 0.0)) return;
     const float prev = g_gpu_frame_ms.load(std::memory_order_relaxed);
@@ -960,7 +1175,9 @@ int GpuHasBc() { return g_gpu_has_bc.load(); }
 int FrameRateNow() {
     if (MoviePlaying()) return MovieFps();
     const RuntimeConfig& c = GetRuntime().config;
-    return c.dynamic_fps ? g_cap_fps.load(std::memory_order_relaxed) : FixedFps(c);
+    if (!c.dynamic_fps) return FixedFps(c);
+    const int rate = g_cap_fps.load(std::memory_order_relaxed), heat = g_thermal_cap.load(std::memory_order_relaxed);
+    return heat ? std::max(MinFps(), std::min(rate, heat)) : rate;
 }
 
 const char* GameVersion() { return g_build ? g_build->version : nullptr; }
@@ -1023,6 +1240,7 @@ void InstallGameHooks() {
         if (ok) {
             g_game_step = step;
             ApplyGrazeFix(rt, step + 1);
+            ApplyCameraEaseFix(rt, step + 4);
             if (rt.config.dynamic_fps)
                 LOGI("hooks", "frame rate: own frame limiter, fps auto (60 / 30 / 20 fps, not below %d; changeable in game), "
                      "game time step follows the frame time", MinFps());
@@ -1055,7 +1273,7 @@ void InstallGameHooks() {
     // game's half- and quarter-size buffers (640x360, 320x180) keep their 720-line sizes whatever the render
     // resolution, and a 4:3 test at 1280x960 died silently on loading a save. Only the width changes: wider
     // than 16:9 shows more at the sides, narrower (4:3: 960x720) less.
-    // Render scale (settings render_scale, 0.5 - 1.0): the same resolution settings at a lower size, height and
+    // Render scale (settings render_scale, 0.4 - 1.0): the same resolution settings at a lower size, height and
     // width together (the height also has a getter with its own default, main+0x6a193c: main+0x6a1968 mov w2, #720).
     // The game draws less and the frame is enlarged to the screen at the end. Heights stay at or below 720 (the
     // fixed half- and quarter-size buffers are then larger than needed). One half-size target is sized from the
@@ -1076,8 +1294,8 @@ void InstallGameHooks() {
             ar = 16.0f / 9.0f;
             ar_ok = false;
         }
-        const float scale = std::clamp(rt.config.render_scale, 0.5f, 1.0f);
-        const int height = std::clamp(int(std::lround(720.0f * scale / 8.0f)) * 8, 360, 720);
+        const float scale = std::clamp(rt.config.render_scale, 0.4f, 1.0f);
+        const int height = std::clamp(int(std::lround(720.0f * scale / 8.0f)) * 8, 288, 720);
         const int width = std::clamp(int(std::lround(float(height) * ar / 8.0f)) * 8, 320, 1920);
         if (width != 1280 || height != 720) {
             std::string err;
@@ -1105,6 +1323,7 @@ void InstallGameHooks() {
         }
     }
     ApplyFxClusterFix(rt);
+    ApplyFileRequestFix(rt);
     if (rt.config.skip_intro) SkipIntroLogos(rt, b);
     if (rt.config.performance_mode) ApplyPerformanceMode(rt, b);
     ApplyShadowQuality(rt, b);
@@ -1132,5 +1351,6 @@ void InstallGameHooks() {
             LOGW("hooks", "could not hook %s: %s", h.name, err.c_str());
     }
 }
+
 
 }  // namespace dsr

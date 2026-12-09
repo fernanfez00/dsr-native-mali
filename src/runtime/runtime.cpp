@@ -1,5 +1,7 @@
 #include "runtime/runtime.h"
+#include "runtime/builtin_cheats.h"
 #include "runtime/cheats.h"
+#include "runtime/mods.h"
 
 #include <cxxabi.h>
 #include <pthread.h>
@@ -50,7 +52,6 @@ void* FindSdkData(const std::string& name, uint64_t size_hint) {
         auto& copy = SdkDataCopies()[name];
         copy.assign(rt.sdk_nso.image.begin() + s.value, rt.sdk_nso.image.begin() + s.value + size);
         copy.resize(std::max<size_t>(copy.size(), 16));
-        LOGD(kTag, "data import %s copied from sdk (%llu bytes)", name.c_str(), (unsigned long long)size);
         return copy.data();
     }
     return nullptr;
@@ -67,6 +68,7 @@ bool LoadGame(const RuntimeConfig& cfg, std::string* err) {
     rt.config = cfg;
     // fast_core_limit: this thread and every game thread it starts stay off the left-out cores.
     dsr::platform::ApplyCoreLimit();
+    mods::Start(cfg.mods_dir, cfg.mods_order, cfg.mods_off);  // before the game mounts its files
     std::vector<uint8_t> file;
     const std::string exefs = cfg.game_dir + "/exefs/";
     if (!loader::ReadFile(exefs + "main", &file)) {
@@ -104,7 +106,9 @@ bool LoadGame(const RuntimeConfig& cfg, std::string* err) {
         *err = "main does not export malloc/free/aligned_alloc";
         return false;
     }
+    mods::ApplyExefs(rt.main_nso.build_id_hex);  // before our own fixes: they leave code a mod changed alone
     InstallGameHooks();
+    cheats::builtin::Init();
     if (!rt.config.dry_run) cheats::Start(rt.config.cheats_dir);
     return true;
 }

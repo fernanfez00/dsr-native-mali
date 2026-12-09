@@ -238,9 +238,11 @@ HLE_FUNC(_ZN2nn2os25FinalizeConditionVariableEPNS0_21ConditionVariableTypeE, voi
     FieldAt<uint8_t>(c, 0) = 0;
 }
 HLE_FUNC(_ZN2nn2os23SignalConditionVariableEPNS0_21ConditionVariableTypeE, void, nn_os_SignalCV, (void* c)) {
+    DSR_NOTE_SIGNAL(c);
     CondVar::Signal(AtomicAt<uint32_t>(c, 4));
 }
 HLE_FUNC(_ZN2nn2os26BroadcastConditionVariableEPNS0_21ConditionVariableTypeE, void, nn_os_BroadcastCV, (void* c)) {
+    DSR_NOTE_SIGNAL(c);
     CondVar::Broadcast(AtomicAt<uint32_t>(c, 4));
 }
 
@@ -285,6 +287,7 @@ HLE_FUNC(_ZN2nn2os13FinalizeEventEPNS0_9EventTypeE, void, nn_os_FinalizeEvent, (
 HLE_ALIAS(nnosFinalizeEvent, nn_os_FinalizeEvent);
 
 HLE_FUNC(_ZN2nn2os11SignalEventEPNS0_9EventTypeE, void, nn_os_SignalEvent, (void* e)) {
+    DSR_NOTE_SIGNAL(e);
     EventView v{e};
     CritSec::Lock(v.cs());
     if (!v.signaled()) {
@@ -310,7 +313,11 @@ HLE_FUNC(_ZN2nn2os9WaitEventEPNS0_9EventTypeE, void, nn_os_WaitEvent, (void* e))
     EventWait(e, -1);
 }
 HLE_ALIAS(nnosWaitEvent, nn_os_WaitEvent);
-HLE_FUNC(_ZN2nn2os12TryWaitEventEPNS0_9EventTypeE, bool, nn_os_TryWaitEvent, (void* e)) { return EventWait(e, 0); }
+HLE_FUNC(_ZN2nn2os12TryWaitEventEPNS0_9EventTypeE, bool, nn_os_TryWaitEvent, (void* e)) {
+    const bool hit = EventWait(e, 0);
+    DSR_NOTE_POLL(e, "TryWaitEvent", hit);
+    return hit;
+}
 HLE_FUNC(_ZN2nn2os14TimedWaitEventEPNS0_9EventTypeENS_8TimeSpanE, bool, nn_os_TimedWaitEvent,
          (void* e, int64_t ns)) {
     DSR_NOTE_WAIT("TimedWaitEvent", e);
@@ -346,7 +353,9 @@ HLE_FUNC(_ZN2nn2os16AcquireSemaphoreEPNS0_13SemaphoreTypeE, void, nn_os_AcquireS
     SemAcquire(s, -1);
 }
 HLE_FUNC(_ZN2nn2os19TryAcquireSemaphoreEPNS0_13SemaphoreTypeE, bool, nn_os_TryAcquireSemaphore, (void* s)) {
-    return SemAcquire(s, 0);
+    const bool hit = SemAcquire(s, 0);
+    DSR_NOTE_POLL(s, "TryAcquireSemaphore", hit);
+    return hit;
 }
 HLE_FUNC(_ZN2nn2os21TimedAcquireSemaphoreEPNS0_13SemaphoreTypeENS_8TimeSpanE, bool, nn_os_TimedAcquireSemaphore,
          (void* s, int64_t ns)) {
@@ -362,14 +371,18 @@ static void SemRelease(void* s, int n) {
     BumpWaitEpoch();
 }
 HLE_FUNC(_ZN2nn2os16ReleaseSemaphoreEPNS0_13SemaphoreTypeE, void, nn_os_ReleaseSemaphore, (void* s)) {
+    DSR_NOTE_SIGNAL(s);
     SemRelease(s, 1);
 }
 HLE_FUNC(_ZN2nn2os16ReleaseSemaphoreEPNS0_13SemaphoreTypeEi, void, nn_os_ReleaseSemaphoreN, (void* s, int n)) {
+    DSR_NOTE_SIGNAL(s);
     SemRelease(s, n);
 }
 HLE_FUNC(_ZN2nn2os24GetCurrentSemaphoreCountEPKNS0_13SemaphoreTypeE, int, nn_os_GetCurrentSemaphoreCount,
          (void* s)) {
-    return SemView{s}.count();
+    const int n = SemView{s}.count();
+    DSR_NOTE_POLL(s, "GetCurrentSemaphoreCount", n > 0);
+    return n;
 }
 
 // ===== ReaderWriterLock ==========================================================================
@@ -503,14 +516,17 @@ static bool MqGet(uintptr_t* out, void* q, bool remove, bool block) {
 }
 HLE_FUNC(_ZN2nn2os16SendMessageQueueEPNS0_16MessageQueueTypeEm, void, nn_os_SendMessageQueue,
          (void* q, uintptr_t v)) {
+    DSR_NOTE_SIGNAL(q);
     DSR_NOTE_WAIT("SendMessageQueue", q);
     MqPut(q, v, false, true);
 }
 HLE_FUNC(_ZN2nn2os19TrySendMessageQueueEPNS0_16MessageQueueTypeEm, bool, nn_os_TrySendMessageQueue,
          (void* q, uintptr_t v)) {
+    DSR_NOTE_SIGNAL(q);
     return MqPut(q, v, false, false);
 }
 HLE_FUNC(_ZN2nn2os15JamMessageQueueEPNS0_16MessageQueueTypeEm, void, nn_os_JamMessageQueue, (void* q, uintptr_t v)) {
+    DSR_NOTE_SIGNAL(q);
     DSR_NOTE_WAIT("JamMessageQueue", q);
     MqPut(q, v, true, true);
 }
@@ -525,7 +541,9 @@ HLE_FUNC(_ZN2nn2os19ReceiveMessageQueueEPmPNS0_16MessageQueueTypeE, void, nn_os_
 }
 HLE_FUNC(_ZN2nn2os22TryReceiveMessageQueueEPmPNS0_16MessageQueueTypeE, bool, nn_os_TryReceiveMessageQueue,
          (uintptr_t * out, void* q)) {
-    return MqGet(out, q, true, false);
+    const bool hit = MqGet(out, q, true, false);
+    DSR_NOTE_POLL(q, "TryReceiveMessageQueue", hit);
+    return hit;
 }
 HLE_FUNC(_ZN2nn2os16PeekMessageQueueEPmPKNS0_16MessageQueueTypeE, void, nn_os_PeekMessageQueue,
          (uintptr_t * out, void* q)) {

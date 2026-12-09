@@ -15,6 +15,8 @@ struct RuntimeConfig {
     std::string save_dir;     // writable directory for save data
     std::string cache_dir;    // writable directory for caches (shaders etc.)
     std::string cheats_dir;   // cheat files (<build id>.txt, runtime/cheats.h); empty = no cheats
+    std::string mods_dir;     // mods (runtime/mods.h); empty = no mods
+    std::string mods_order, mods_off;  // settings.txt: mod ids first-wins / turned off, '|'-separated
     bool dry_run = false;     // map + relocate + bind only, never execute guest code
     bool abort_on_unimplemented = false;
     bool docked = false;      // nn::oe::GetOperationMode: false = handheld (720p), true = console
@@ -44,8 +46,11 @@ struct RuntimeConfig {
     bool late_depth = false;
     bool profile = true;          // diagnostics: sampling CPU profile of the busy threads, logged every 10 s
     float gamma = 1.0f;           // extra display gamma applied through the game's brightness ramp (> 1 lifts shadows)
-    // mailbox_pacing: with present_mode mailbox, each frame is held back to finish half a refresh before the refresh
-    // it is meant for (vk_backend.cpp, MailboxHold): no dropped or repeated frames, still no queue. 0 = plain mailbox.
+    // mailbox_pacing (menu: Frame pacing), every display-pacing change since v0.5.0 together. 1 = synced to the
+    // display: with present_mode mailbox the frame limiter starts frames on the screen's refresh grid with a phase
+    // that centres each frame between two refreshes (hooks.cpp FrameLimiter, vk_backend.cpp MailboxHold), even time
+    // steps, and the present-side pace stands down. 0 = classic, as in v0.5.0: a plain 60 fps limiter and the
+    // present-side pace, nothing tied to the screen's refreshes.
     bool mailbox_pacing = true;
     // split_submit: a frame's command list goes to the GPU in up to three parts, at render pass ends, so the GPU starts
     // drawing while the rest is still being translated (vk_backend.cpp, MaybeSplitSubmit); 0 = one submission,
@@ -97,7 +102,7 @@ struct RuntimeConfig {
     int skip_hidden = 0;
     int render_width = 1280;  // the game's render size once aspect_ratio and render_scale are applied
     int render_height = 720;
-    float render_scale = 1.0f;  // settings render_scale: 0.5 - 1.0 of the game's 720-line resolution
+    float render_scale = 1.0f;  // settings render_scale: 0.4 - 1.0 of the game's 720-line resolution
     // GPU driver: settings.txt `gpu_driver` (a file in DSRNative/drivers, or "system"). The Android front end
     // copies (or unzips) it into the app's private folder: gpu_driver_dir (ends in '/') holds gpu_driver_lib.
     // Empty gpu_driver_lib: the system driver.
@@ -108,6 +113,15 @@ struct RuntimeConfig {
     // The swapchain has the game's frame size and the system compositor scales it to the screen, instead of the
     // GPU filling a screen-sized image each frame.
     bool compositor_scaling = true;
+    // adaptive_output (settings menu "Adaptive output"): the output resolution (the sharp image: HUD, text and what
+    // FXAA / FSR enlarge the 3D picture into) follows the GPU's load while the game runs: it goes down in steps of
+    // 0.85x after sustained pressure (measured GPU time above 95% of the frame period for 60 frames), from
+    // adaptive_max (<= 1.0) down to adaptive_min (and never under the game's render size), and back up one step
+    // after 360 frames under 65%. Under the last step the sharp image is bypassed (FXAA / FSR / sharp HUD off). Needs
+    // sharp_hud, fxaa or fsr. The game's own render resolution (render_scale) is fixed at start. Applied while playing.
+    bool adaptive_output = false;
+    float adaptive_min = 0.50f;
+    float adaptive_max = 1.00f;
     // GPUs without BC textures (Mali; Adreno 6xx without BCeNabler): BC1 textures are re-encoded as ETC2 (same size
     // as BC1) instead of decoded to RGBA8 (4x larger), when the GPU has ETC2 (bc_etc2); BC3 too with bc3_etc2
     // (4x smaller than RGBA8, but lossier: off by default).
@@ -121,6 +135,11 @@ struct RuntimeConfig {
     // are re-encoded as ASTC and BC5 normal maps as ASTC luminance + alpha, instead of ETC2 / decoded RGBA8.
     // astc_block: 4, 6 or 8 (world textures; the HUD, text and small textures stay 4x4).
     bool bc_astc = false;
+    // bc1_astc ("Fast ASTC"): on GPUs without BC but with ASTC (Mali), BC1 and BC3 textures are rewritten as ASTC 4x4
+    // block for block (astc_encode.h TranscodeBc1ToAstc4x4 / TranscodeBc3ToAstc4x4: the same colours, ~100x less CPU
+    // than an encode) instead of BC1 re-encoded as ETC2 and BC3 decoded to RGBA8 (4x the GPU memory). BC3 blocks
+    // whose alpha varies are encoded. Takes BC1 / BC3 before bc_astc's encoder. 0 = as before.
+    bool bc1_astc = true;
     int astc_block = 4;
     // mali_bc (experimental, Mali GPUs only; the BC texture support of the malisx2 driver, which samples BC1-7 on
     // Mali-G52 / G57 / G610): 0 = BC textures are used as they are when the driver reports them (else converted as
@@ -138,6 +157,16 @@ struct RuntimeConfig {
     // mali_barriers = 1 (PR #13): narrow layout-transition barriers (destination = the stages that use the image) and
     // render targets made readable when their pass ends, so a tile-based GPU (Mali) can overlap passes. Off by default.
     bool mali_barriers = false;
+    // pvr_safe = 1 (settings.txt): plainer SPIR-V (dsr::spv::g_safe_spirv), no pipeline cache, the first pipelines
+    // logged as they are built. For PowerVR drivers that crash compiling the first pipeline.
+    bool pvr_safe = false;
+    // depth_discard = 1 (settings.txt; off by default, experimental): a pass's depth is not stored when what comes next never reads it
+    // (learned per pass over 30 frames; see vk_backend DepthStoreOp). Saves tile-based GPUs (Mali, Adreno) memory
+    // writes. 0 = always stored.
+    bool depth_discard = false;
+    // early_depth = 1 (settings.txt, default): a depth copy a shader needs mid-pass is made at that pass's start when
+    // nothing writes depth before the read (no pass split). 0 = copied where needed (splits the pass).
+    bool early_depth = true;
     // performance_mode = 1: the engine's own lower-quality options: low-quality effects, 1024x1024 shadow maps instead
     // of 2048x2048 (read at start-up). The menu also sets render_scale 0.75 when it is turned on.
     bool performance_mode = false;
@@ -185,7 +214,7 @@ struct RuntimeConfig {
     bool touch_gpu = true;
     bool record_thread = true;  // record Vulkan commands on a second thread (draw preparation stays on the render thread)
     bool pin_render_thread = false;  // keep the render thread on the fastest CPU core(s) (slower on 8 Gen 2: off)
-    float exposure = 1.37f;       // scales the tone-mapping exposure (1.0 = as the game draws it)
+    float exposure = 1.0f;        // scales the tone-mapping exposure (1.0 = as the game draws it)
 };
 
 struct Runtime {
@@ -222,10 +251,18 @@ int FrameRateNow();  // the rate the frame limiter paces to now (the cap, or the
 // Smoothed GPU time of one submission in ms (0 = not known yet), from the Vulkan backend's GPU timestamps: what the
 // dynamic frame rate (fps = auto) weighs against the frame period.
 void ReportGpuFrameTime(double ms);
+float GpuFrameMs();  // smoothed GPU time of a frame in ms (0 = none measured yet)
 // present_mode mailbox pacing (vk_backend.cpp, MailboxHold), once per frame: how much earlier than its aim (half a
 // refresh before the nearest refresh) the frame will finish, in ms, within half a refresh (negative: later). The
 // frame limiter moves the phase of its refresh-grid deadlines by it.
 void ReportPresentSlack(double ms);
+// Display-timed pacing: moves the limiter's phase by `ms` at once (negative: frames start earlier) and resets the
+// smoothed slack to its aim, for a frame that nearly missed (or came far too early for) the compositor.
+void NudgePacingPhase(double ms);
+// fps = auto: Android's thermal status (0 none .. 6 shutdown; -1 unknown), polled by the platform layer. From
+// moderate (2) the automatic rate stays at 30 fps or lower, from critical (4) at 20, until it has been below
+// moderate for 30 s.
+void SetThermalStatus(int status);
 // The display's last refresh (steady_clock / CLOCK_MONOTONIC ns) and refresh period, from the Vulkan backend's
 // AChoreographer thread (present_mode mailbox): the frame limiter then starts frames on the refresh grid.
 void ReportDisplayRefresh(int64_t last_ns, int64_t period_ns);
@@ -234,6 +271,13 @@ void ReportDisplayRefresh(int64_t last_ns, int64_t period_ns);
 std::string TakeLimiterReport();
 // The frame limiter is pacing to the display's refreshes (present_mode mailbox pacing reports came lately).
 bool DisplayPacingActive();
+// steady_clock ns when the game's current frame started (the frame limiter let it go): late-frame diagnostics.
+int64_t LastFrameStartNs();
+// The display refresh the last frame was paced on (steady ns, the refresh grid), 0 when not paced on the grid.
+int64_t LastFrameSlotNs();
+// Frames are held to their refresh (vk_backend.cpp, FIFO at a 30 cap): the pacing phase may span the frame's
+// whole period instead of one refresh.
+void SetPacingHold(bool on);
 // The frame limiter paced the last frame itself (it is skipped while the game turns it off: loading screens, some
 // menus); then the present-side pace stands down.
 bool LimiterPacedRecently();

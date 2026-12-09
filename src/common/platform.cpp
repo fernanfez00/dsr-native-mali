@@ -1,5 +1,6 @@
 #include "common/platform.h"
 
+#include <cmath>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -347,6 +348,33 @@ bool UseSlowCores() {
 }
 
 namespace {
+std::mutex g_graph_mutex;
+constexpr int kGraphKeep = 512;
+float g_graph[2][kGraphKeep];
+uint64_t g_graph_n[2] = {0, 0};
+std::atomic<int64_t> g_graph_watched{0};
+int64_t GraphNow() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+}  // namespace
+void FrameGraphAdd(int series, float ms) {
+    if (series < 0 || series > 1) return;
+    std::lock_guard<std::mutex> lk(g_graph_mutex);
+    g_graph[series][g_graph_n[series]++ % kGraphKeep] = ms;
+}
+int FrameGraphCopy(int series, float* out, int max) {
+    g_graph_watched.store(GraphNow(), std::memory_order_relaxed);
+    if (series < 0 || series > 1 || !out || max <= 0) return 0;
+    std::lock_guard<std::mutex> lk(g_graph_mutex);
+    const uint64_t n = g_graph_n[series];
+    const int count = int(std::min<uint64_t>(n, uint64_t(std::min(max, kGraphKeep))));
+    for (int i = 0; i < count; i++) out[i] = g_graph[series][(n - count + i) % kGraphKeep];
+    return count;
+}
+bool FrameGraphWatched() { return GraphNow() - g_graph_watched.load(std::memory_order_relaxed) < 2'000'000'000; }
+
+namespace {
 std::mutex g_touch_mutex;
 std::vector<uint8_t> g_touch_atlas;
 int g_touch_aw = 0, g_touch_ah = 0, g_touch_vw = 1, g_touch_vh = 1;
@@ -457,8 +485,55 @@ double WaitWhilePaused(int grace_ms) {
 }
 namespace {
 std::atomic<ShowNoticeFn> g_show_notice{nullptr};
+std::mutex g_rumble_mutex;
+std::condition_variable g_rumble_cv;
+float g_rumble[2] = {0, 0};
+uint64_t g_rumble_gen = 0;
+std::chrono::steady_clock::time_point g_rumble_sent_at[2];  // the game's last value for each side
+bool g_rumble_stale_logged = false;
+}
+void SetRumble(int side, float strength) {
+    if (side < 0 || side > 1) return;
+    strength = std::clamp(strength, 0.0f, 1.0f);
+    std::lock_guard<std::mutex> lk(g_rumble_mutex);
+    g_rumble_sent_at[side] = std::chrono::steady_clock::now();
+    if (std::fabs(g_rumble[side] - strength) < 1.0f / 64 && (strength > 0) == (g_rumble[side] > 0)) return;
+    g_rumble[side] = strength;
+    g_rumble_gen++;
+    g_rumble_cv.notify_all();
+}
+void WaitRumble(int timeout_ms, float* left, float* right) {
+    std::unique_lock<std::mutex> lk(g_rumble_mutex);
+    const uint64_t gen = g_rumble_gen;
+    g_rumble_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return g_rumble_gen != gen; });
+    const bool paused = IsPaused();
+    // The game sends its rumble every frame while it lasts. One that stops sending with a value still on (a loading
+    // screen, a cutscene, its thread stopped) left the controller vibrating until the next rumble (Thor 15:30 log):
+    // a side the game has not sent to for half a second is still.
+    const auto now = std::chrono::steady_clock::now();
+    float v[2];
+    for (int i = 0; i < 2; i++) {
+        v[i] = paused ? 0 : g_rumble[i];
+        if (v[i] > 0 && now - g_rumble_sent_at[i] > std::chrono::milliseconds(500)) {
+            if (!g_rumble_stale_logged) {
+                g_rumble_stale_logged = true;
+                LOGI("platform", "vibration: the game stopped sending with rumble on (side %d, %.2f): stopped", i,
+                     v[i]);
+            }
+            g_rumble[i] = 0;
+            v[i] = 0;
+        }
+    }
+    *left = v[0];
+    *right = v[1];
 }
 void SetShowNotice(ShowNoticeFn fn) { g_show_notice.store(fn); }
+std::atomic<SaveSettingFn> g_save_setting{nullptr};
+void SetSaveSetting(SaveSettingFn fn) { g_save_setting.store(fn); }
+bool SaveSetting(const char* key, const char* value) {
+    SaveSettingFn fn = g_save_setting.load();
+    return fn && fn(key, value);
+}
 void ShowNotice(const char* text) {
     LOGI("platform", "notice: %s", text);
     if (ShowNoticeFn fn = g_show_notice.load()) fn(text);

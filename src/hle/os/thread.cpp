@@ -152,8 +152,6 @@ void* ThreadTrampoline(void* p) {
     MarkPoller(ht);
     dsr::platform::ReleaseInheritedPin();  // created by the pinned main thread (few fast cores: not pinned)
     dsr::profiler::RegisterCurrentThread(ht->name.empty() ? "guest" : ht->name.c_str());
-    LOGD(kTag, "thread %llu '%s' start entry=%p arg=%p", (unsigned long long)ht->id, ht->name.c_str(), ht->entry,
-         ht->arg);
     arch::GuestCall<void>(ht->entry, ht->arg);
     RunTlsDestructors();
     ht->state.store(uint32_t(State::Exited), std::memory_order_release);
@@ -335,50 +333,11 @@ HLE_FUNC(_ZN2nn2os19GetCurrentStackInfoEPmS1_, void, nn_os_GetCurrentStackInfo, 
 
 namespace dsr::hle::os {
 namespace {
-// Diagnostics: who sleeps how long (finds the game's frame limiter). Per caller (guest return address and the
-// caller's own return address, both as main+offset), every 10 s, the ones that slept the most.
-struct SleepSite {
-    uint64_t calls = 0;
-    int64_t total_ns = 0, min_ns = INT64_MAX, max_ns = 0;
-    std::string thread;
-};
-std::mutex g_sleep_mutex;
-std::map<std::pair<uintptr_t, uintptr_t>, SleepSite> g_sleep_sites;
-std::chrono::steady_clock::time_point g_sleep_report = std::chrono::steady_clock::now();
-
 uintptr_t MainOffset(uintptr_t a) {
     const dsr::loader::Module& m = dsr::GetRuntime().main;
     return m.Contains(a) ? a - m.base() : 0;
 }
 
-void RecordSleep(uintptr_t ret, uintptr_t frame, int64_t ns) {
-    // `frame` is the calling guest function's frame record (its x29): [frame + 8] is where it returns to.
-    uintptr_t ret2 = 0;
-    if (t_current && frame >= t_current->stack_lo && frame + 16 <= t_current->stack_hi)
-        ret2 = *reinterpret_cast<const uintptr_t*>(frame + 8);
-    const auto key = std::make_pair(MainOffset(ret), MainOffset(ret2));
-    std::lock_guard<std::mutex> lk(g_sleep_mutex);
-    SleepSite& site = g_sleep_sites[key];
-    site.calls++;
-    site.total_ns += ns;
-    site.min_ns = std::min(site.min_ns, ns);
-    site.max_ns = std::max(site.max_ns, ns);
-    if (site.thread.empty() && t_current) site.thread = t_current->name;
-    const auto now = std::chrono::steady_clock::now();
-    if (now - g_sleep_report < std::chrono::seconds(10)) return;
-    g_sleep_report = now;
-    std::vector<std::pair<int64_t, std::pair<std::pair<uintptr_t, uintptr_t>, SleepSite>>> top;
-    for (auto& [k, v] : g_sleep_sites) top.push_back({v.total_ns, {k, v}});
-    std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.first > b.first; });
-    for (size_t i = 0; i < top.size() && i < 6; i++) {
-        const auto& [k, v] = top[i].second;
-        if (v.total_ns < 50'000'000) break;
-        LOGI(kTag, "sleep: main+0x%lx (from main+0x%lx) thread '%s': %llu calls, %.1f s total, %.2f-%.2f ms",
-             (unsigned long)k.first, (unsigned long)k.second, v.thread.c_str(), (unsigned long long)v.calls,
-             v.total_ns / 1e9, v.min_ns / 1e6, v.max_ns / 1e6);
-    }
-    g_sleep_sites.clear();
-}
 }  // namespace
 }  // namespace dsr::hle::os
 
@@ -398,7 +357,11 @@ void NoteBlocked(bool blocked) {
     if (!t) return;
     const int64_t now = NowNs();  // only on the blocking path (a futex or a sleep follows)
     if (blocked) {
-        if (!t->blocked_since.load(std::memory_order_relaxed)) t->blocked_since.store(now, std::memory_order_relaxed);
+        if (!t->blocked_since.load(std::memory_order_relaxed)) {
+            t->blocked_since.store(now, std::memory_order_relaxed);
+            const char* kind = t->wait_kind.load(std::memory_order_relaxed);
+            profiler::NoteWaitStart(kind ? kind : "an nn::os wait");
+        }
     } else {
         const int64_t since = t->blocked_since.load(std::memory_order_relaxed);
         t->blocked_since.store(0, std::memory_order_relaxed);
@@ -406,6 +369,7 @@ void NoteBlocked(bool blocked) {
         // Stutter diagnostics: waits of 4 ms on (deliberate sleeps aside) go to the profiler, which lists the ones
         // that covered a slow frame.
         const char* kind = t->wait_kind.load(std::memory_order_relaxed);
+        if (since) profiler::NoteWait(kind ? kind : "an nn::os wait", now - since);
         if (since && now - since >= 4'000'000 && profiler::Enabled() && !(kind && strcmp(kind, "SleepThread") == 0)) {
             char what[200];
             int len = snprintf(what, sizeof(what), "%s @%llx", kind ? kind : "a wait",
@@ -437,14 +401,116 @@ const char* CurrentThreadName() {
     return t ? t->name.c_str() : nullptr;
 }
 
+// ---- who woke what (NoteSignal / NotePoll) ----------------------------------------------------------
+// Fixed tables, lossy on collisions (a newer object takes a slot after 8 probes); relaxed atomics: the numbers are
+// for a dump taken while things stand still, not exact under traffic.
+namespace {
+struct SignalRec {
+    std::atomic<uintptr_t> obj{0}, ret{0};
+    std::atomic<HostThread*> thread{nullptr};
+    std::atomic<int64_t> last_ns{0};
+    std::atomic<uint64_t> count{0};
+};
+struct PollRec {
+    std::atomic<uintptr_t> obj{0}, ret{0};
+    std::atomic<const char*> kind{nullptr};
+    std::atomic<HostThread*> thread{nullptr};
+    std::atomic<uint64_t> count{0}, hits{0}, count_dumped{0}, hits_dumped{0};
+};
+constexpr size_t kSignalRecs = 4096, kPollRecs = 1024;
+SignalRec g_signals[kSignalRecs];
+PollRec g_polls[kPollRecs];
+size_t RecHash(uintptr_t k) { return size_t((uint64_t(k) * 0x9E3779B97F4A7C15ull) >> 40); }
+SignalRec* FindSignal(uintptr_t obj, bool add) {
+    const size_t h = RecHash(obj);
+    for (size_t i = 0; i < 8; i++) {
+        SignalRec& r = g_signals[(h + i) % kSignalRecs];
+        uintptr_t cur = r.obj.load(std::memory_order_relaxed);
+        if (cur == obj) return &r;
+        if (!add) continue;
+        if (cur == 0 && r.obj.compare_exchange_strong(cur, obj, std::memory_order_relaxed)) return &r;
+        if (cur == obj) return &r;
+    }
+    if (!add) return nullptr;
+    SignalRec& r = g_signals[h % kSignalRecs];  // full: the newest object takes the first slot
+    r.obj.store(obj, std::memory_order_relaxed);
+    r.count.store(0, std::memory_order_relaxed);
+    return &r;
+}
+}  // namespace
+
+void NoteSignal(const void* obj, uintptr_t ret) {
+    if (!obj) return;
+    SignalRec* r = FindSignal(reinterpret_cast<uintptr_t>(obj), true);
+    r->ret.store(ret, std::memory_order_relaxed);
+    r->thread.store(t_current, std::memory_order_relaxed);
+    r->last_ns.store(NowNs(), std::memory_order_relaxed);
+    r->count.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NotePoll(const void* obj, const char* kind, uintptr_t ret, bool hit) {
+    const uintptr_t o = reinterpret_cast<uintptr_t>(obj);
+    const size_t h = RecHash(o ^ (ret * 31));
+    for (size_t i = 0; i < 8; i++) {
+        PollRec& r = g_polls[(h + i) % kPollRecs];
+        uintptr_t cur = r.obj.load(std::memory_order_relaxed);
+        if (cur == 0 && r.obj.compare_exchange_strong(cur, o, std::memory_order_relaxed)) {
+            r.ret.store(ret, std::memory_order_relaxed);
+            r.kind.store(kind, std::memory_order_relaxed);
+            cur = o;
+        }
+        if (cur == o && r.ret.load(std::memory_order_relaxed) == ret) {
+            r.thread.store(t_current, std::memory_order_relaxed);
+            r.count.fetch_add(1, std::memory_order_relaxed);
+            if (hit) r.hits.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+// The state of a sync object a thread sleeps on, and who last woke it ("" when nothing to say). `blocked_s`: how
+// long the thread has slept. A semaphore with a count or an event left signaled under a sleeping thread is a
+// wake-up the thread missed (our bug, not the game's): flagged.
+static std::string WaitObjectState(const char* kind, uintptr_t obj, double blocked_s, int64_t now,
+                                   const std::unordered_map<const HostThread*, std::string>& tnames) {
+    std::string out;
+    char b[200];
+    if (!kind || !obj) return out;
+    const bool sem = !std::strcmp(kind, "AcquireSemaphore") || !std::strcmp(kind, "TimedAcquireSemaphore");
+    const bool ev = !std::strcmp(kind, "WaitEvent") || !std::strcmp(kind, "TimedWaitEvent");
+    if (sem) {
+        const int count = *reinterpret_cast<const int*>(obj + 0x14), max = *reinterpret_cast<const int*>(obj + 0x18);
+        std::snprintf(b, sizeof b, ", count %d of %d", count, max);
+        out += b;
+        if (count > 0 && blocked_s > 1.0) out += " (MISSED WAKE-UP: a count is free while it sleeps)";
+    } else if (ev && *reinterpret_cast<const bool*>(obj + 0x10) && blocked_s > 1.0) {
+        out += " (MISSED WAKE-UP: the event is signaled while it sleeps)";
+    }
+    if (SignalRec* r = FindSignal(obj, false)) {
+        const int64_t at = r->last_ns.load(std::memory_order_relaxed);
+        const HostThread* who = r->thread.load(std::memory_order_relaxed);
+        auto it = tnames.find(who);
+        std::snprintf(b, sizeof b, "; woken %llu times, last %.1f s ago by '%s' from main+0x%lx",
+                      (unsigned long long)r->count.load(std::memory_order_relaxed), at ? (now - at) / 1e9 : -1.0,
+                      who ? (it != tnames.end() ? it->second.c_str() : "an ended thread") : "a host thread",
+                      (unsigned long)MainOffset(r->ret.load(std::memory_order_relaxed)));
+        out += b;
+    } else if (sem || ev || std::strstr(kind, "ConditionVariable") || std::strstr(kind, "MessageQueue")) {
+        out += "; never woken (or not since the record was reused)";
+    }
+    return out;
+}
+
 void DumpGuestThreads(const char* why) {
     const int64_t now = NowNs();
     std::vector<HostThread*> threads;
     std::unordered_map<uintptr_t, std::string> names;  // guest ThreadType* -> name (mutex owners)
+    std::unordered_map<const HostThread*, std::string> tnames;  // live threads (who woke what)
     {
         std::lock_guard<std::mutex> lk(g_threads_mutex);
         for (auto& [g, ht] : g_threads) {
             names[reinterpret_cast<uintptr_t>(g)] = ht->name;
+            tnames[ht.get()] = ht->name;
             if (ht->state.load() != uint32_t(State::Exited)) threads.push_back(ht.get());
         }
     }
@@ -473,14 +539,43 @@ void DumpGuestThreads(const char* why) {
                 std::snprintf(extra, sizeof extra, ", event %s",
                               *reinterpret_cast<const bool*>(obj + 0x10) ? "signaled" : "not signaled");
             }
-            LOGW(kTag, "  '%s': blocked %.1f s in %s(0x%lx) from main+0x%lx (from main+0x%lx)%s", t->name.c_str(),
+            const std::string state = WaitObjectState(kind, obj, (now - since) / 1e9, now, tnames);
+            LOGW(kTag, "  '%s': blocked %.1f s in %s(0x%lx) from main+0x%lx (from main+0x%lx)%s%s", t->name.c_str(),
                  (now - since) / 1e9, kind ? kind : "a host wait", (unsigned long)obj, (unsigned long)MainOffset(ret),
-                 (unsigned long)MainOffset(ret2), extra);
+                 (unsigned long)MainOffset(ret2), extra, state.c_str());
         } else {
             LOGW(kTag, "  '%s': running; last nn::os wait %s(0x%lx) from main+0x%lx, %.1f s ago", t->name.c_str(),
                  kind ? kind : "(none)", (unsigned long)obj, (unsigned long)MainOffset(ret),
                  until ? (now - until) / 1e9 : -1.0);
         }
+    }
+    // What running threads kept checking since the last dump (a loading screen that waits on something polls it
+    // every frame): the busiest polls, with how often they succeeded and the object's wake history.
+    struct Top {
+        PollRec* r;
+        uint64_t n, hits;
+    };
+    std::vector<Top> top;
+    for (PollRec& r : g_polls) {
+        if (!r.obj.load(std::memory_order_relaxed)) continue;
+        const uint64_t c = r.count.load(std::memory_order_relaxed), h = r.hits.load(std::memory_order_relaxed);
+        const uint64_t n = c - r.count_dumped.exchange(c, std::memory_order_relaxed);
+        const uint64_t hn = h - r.hits_dumped.exchange(h, std::memory_order_relaxed);
+        if (n) top.push_back({&r, n, hn});
+    }
+    std::sort(top.begin(), top.end(), [](const Top& a, const Top& b) { return a.n > b.n; });
+    if (!top.empty()) LOGW(kTag, "polled since the last dump (by object and caller, busiest first):");
+    for (size_t i = 0; i < top.size() && i < 12; i++) {
+        PollRec& r = *top[i].r;
+        const HostThread* who = r.thread.load(std::memory_order_relaxed);
+        auto it = tnames.find(who);
+        const uintptr_t obj = r.obj.load(std::memory_order_relaxed);
+        const std::string state = WaitObjectState(r.kind.load(std::memory_order_relaxed), obj, 0.0, now, tnames);
+        LOGW(kTag, "  %s(0x%lx) from main+0x%lx by '%s': %llu times, %llu succeeded%s",
+             r.kind.load(std::memory_order_relaxed), (unsigned long)obj,
+             (unsigned long)MainOffset(r.ret.load(std::memory_order_relaxed)),
+             who ? (it != tnames.end() ? it->second.c_str() : "an ended thread") : "a host thread",
+             (unsigned long long)top[i].n, (unsigned long long)top[i].hits, state.c_str());
     }
 }
 
@@ -505,8 +600,6 @@ void PollerClockRead() {
 }  // namespace dsr::hle::os
 
 HLE_FUNC(_ZN2nn2os11SleepThreadENS_8TimeSpanE, void, nn_os_SleepThread, (int64_t ns)) {
-    dsr::hle::os::RecordSleep(reinterpret_cast<uintptr_t>(__builtin_return_address(0)),
-                *static_cast<const uintptr_t*>(__builtin_frame_address(0)), ns);  // saved x29: the caller's frame
     // In the background the game's polling threads (network, streaming) are held at their next sleep, after a
     // grace period so a save being written finishes first.
     dsr::platform::WaitWhilePaused(3000);

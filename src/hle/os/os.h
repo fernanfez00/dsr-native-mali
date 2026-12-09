@@ -56,6 +56,16 @@ struct BlockedScope {
     ~BlockedScope() { NoteBlocked(false); }
 };
 void DumpGuestThreads(const char* why);
+// Who woke what (stuck loading screens: a thread asleep on an object nobody signalled, or one that was signalled and
+// slept on): every release / signal / broadcast / send notes the object, the caller and the thread (a fixed table,
+// a few relaxed stores). Polls (Try*, zero timeouts, GetCurrentSemaphoreCount) are counted by object and caller:
+// what a thread that is running but getting nowhere keeps checking. DumpGuestThreads prints both.
+void NoteSignal(const void* obj, uintptr_t ret);
+void NotePoll(const void* obj, const char* kind, uintptr_t ret, bool hit);
+#define DSR_NOTE_SIGNAL(obj) \
+    ::dsr::hle::os::NoteSignal(obj, reinterpret_cast<uintptr_t>(__builtin_return_address(0)))
+#define DSR_NOTE_POLL(obj, kind, hit) \
+    ::dsr::hle::os::NotePoll(obj, kind, reinterpret_cast<uintptr_t>(__builtin_return_address(0)), hit)
 // The calling guest thread's name (null on host threads the game never saw).
 const char* CurrentThreadName();
 // In an HLE function the guest calls directly: its return address, and the caller's frame record (saved x29).
