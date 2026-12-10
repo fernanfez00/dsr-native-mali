@@ -158,7 +158,50 @@ public class GameActivity extends NativeActivity {
 
     /** Called by native code (any thread): a short message on screen, e.g. after a GPU driver error. */
     public void showNotice(final String text) {
+        if (text.startsWith("\u0001")) {  // the texture cache build's percentage
+            runOnUiThread(() -> showCacheProgress(Integer.parseInt(text.substring(1))));
+            return;
+        }
         runOnUiThread(() -> android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show());
+    }
+
+    private android.widget.TextView mCacheView;
+
+    /** A line at the top of the screen that stays while the texture cache is built; touches pass through it. */
+    private void showCacheProgress(int percent) {
+        if (isFinishing() || isDestroyed()) return;
+        if (mCacheView == null) {
+            if (percent >= 100) return;
+            android.widget.TextView v = new android.widget.TextView(this);
+            v.setTextColor(0xffffffff);
+            v.setBackgroundColor(0xcc000000);
+            v.setTextSize(14);
+            v.setPadding(32, 12, 32, 12);
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                    android.graphics.PixelFormat.TRANSLUCENT);
+            lp.gravity = android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL;
+            try {
+                getWindowManager().addView(v, lp);
+            } catch (RuntimeException e) {
+                return;  // no window yet: the next update tries again
+            }
+            mCacheView = v;
+        }
+        mCacheView.setText(percent >= 100 ? Strings.t("texc_ready") : Strings.t("texc_building", percent));
+        if (percent >= 100) mCacheView.postDelayed(this::removeCacheProgress, 5000);
+    }
+
+    private void removeCacheProgress() {
+        if (mCacheView == null) return;
+        try {
+            getWindowManager().removeViewImmediate(mCacheView);
+        } catch (RuntimeException ignored) {
+            // already gone with the window
+        }
+        mCacheView = null;
     }
 
     /** Called by native code when the game files are not found, or found incomplete. */
@@ -646,6 +689,7 @@ public class GameActivity extends NativeActivity {
         KeepAliveService.apply(this, false);  // the notification goes with the game
         // Android can destroy this activity and create a new one while the game keeps running (time on the home
         // screen): overlays and the menu go with this one, the new one gets its own (android_main re-attaches them).
+        removeCacheProgress();
         TouchControls.activityDestroyed(this);
         FpsCounter.activityDestroyed(this);
         SettingsMenu.activityDestroyed(this);

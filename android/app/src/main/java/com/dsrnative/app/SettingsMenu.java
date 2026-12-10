@@ -606,8 +606,8 @@ public final class SettingsMenu {
                 new String[] {"192", "128", "96", "64"}, new String[] {"192 MB", "128 MB", "96 MB", "64 MB"}, "192");
         // Used by every GPU without BC textures (not only Mali): with the general GPU options.
         choice("tex_cache_mb", Strings.t("texc_t"), Strings.t("texc_n") + " " + Strings.t("changes_next"),
-                new String[] {"512", "1024", "256", "0"},
-                new String[] {"512 MB", "1024 MB", "256 MB", Strings.t("off")}, "512");
+                new String[] {"512", "1024", "256", "-1", "0"},
+                new String[] {"512 MB", "1024 MB", "256 MB", Strings.t("texc_nolimit"), Strings.t("off")}, "512");
         choice("tex_prewarm", Strings.t("tprew_t"), Strings.t("tprew_n"),
                 new String[] {"0", "1", "2", "3"}, new String[] {Strings.t("off"), Strings.t("on"), Strings.t("tprew_build"), Strings.t("tprew_all")}, "0");
         choice("mailbox_pacing", Strings.t("pacing_t"), Strings.t("pacing_n") + " " + Strings.t("changes_next"),

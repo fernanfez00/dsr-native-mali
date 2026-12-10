@@ -1447,6 +1447,13 @@ final class Strings {
                 "Construir o cache", "Построить кэш", "キャッシュを構築", "캐시 구축", "构建缓存", "建構快取");
         put("tprew_all", "All at once", "Tout d'un coup", "Alles auf einmal", "Tutto insieme", "Todo de una vez",
                 "Tudo de uma vez", "Всё сразу", "すべて一括", "한 번에 전부", "一次全部", "一次全部");
+        put("texc_nolimit", "No limit", "Sans limite", "Unbegrenzt", "Senza limite", "Sin límite",
+                "Sem limite", "Без ограничения", "無制限", "무제한", "无限制", "無限制");
+        put("texc_building", "Creating texture cache… %d%%", "Création du cache de textures… %d%%", "Textur-Cache wird erstellt… %d%%",
+                "Creazione cache texture… %d%%", "Creando caché de texturas… %d%%", "Criando cache de texturas… %d%%",
+                "Создание кэша текстур… %d%%", "テクスチャキャッシュを作成中… %d%%", "텍스처 캐시 생성 중… %d%%", "正在创建纹理缓存… %d%%", "正在建立紋理快取… %d%%");
+        put("texc_ready", "Texture cache ready", "Cache de textures prêt", "Textur-Cache fertig", "Cache texture pronta",
+                "Caché de texturas lista", "Cache de texturas pronto", "Кэш текстур готов", "テクスチャキャッシュ完成", "텍스처 캐시 완료", "纹理缓存已完成", "紋理快取已完成");
         put("tprew_n",
                 "Converts the game's compressed textures a few at a time before they are first drawn, so the stalls of a first visit to an area are fewer. Uses more memory. \"Build the cache\" fills the texture cache in one pass through the game (4 GB of disk, more memory).",
                 "Convertit les textures compressées du jeu quelques-unes à la fois avant leur premier affichage: moins de saccades à la première visite d'une zone. Utilise plus de mémoire. « Construire le cache » remplit le cache de textures en un parcours du jeu (4 Go de disque, plus de mémoire).",

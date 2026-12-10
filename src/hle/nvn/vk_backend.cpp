@@ -1113,6 +1113,18 @@ public:
         int threads = 1;
         uint64_t containers = 0, textures = 0, made = 0, present = 0;
     };
+    // The texture disk cache's limit. tex_cache_mb -1: no limit (only the free space).
+    static uint64_t TexCacheBytes(const dsr::RuntimeConfig& rc) {
+        if (rc.tex_cache_mb < 0) return 1ull << 50;
+        const int build = rc.tex_prewarm >= 3 ? 8192 : rc.tex_prewarm >= 2 ? 4096 : 0;
+        return uint64_t(std::max(build, rc.tex_cache_mb)) << 20;
+    }
+    // On-screen progress of the build: GameActivity.showNotice takes a text starting with \x01 as its percentage
+    static void BuildNotice(int percent) {
+        char text[16];
+        snprintf(text, sizeof text, "\x01%d", percent);
+        dsr::platform::ShowNotice(text);
+    }
     void StartBuildAll() {
         static std::atomic<bool> started{false};
         if (started.exchange(true)) return;
@@ -1148,7 +1160,7 @@ public:
         }
         st->mip_skip = mip_skip_;
         st->threads = std::clamp(dsr::platform::UsableCpus() - 2, 1, 6);
-        TexDiskCache::Get().Open(rc.cache_dir, 8192ull << 20);
+        TexDiskCache::Get().Open(rc.cache_dir, TexCacheBytes(rc));
         if (!TexDiskCache::Get().Enabled()) {
             LOGW(kTag, "build all textures: the texture disk cache is off");
             return;
@@ -1167,6 +1179,13 @@ public:
         }
         LOGI(kTag, "build all textures: %zu archives, %d threads", files.size(), st.threads);
         auto last = std::chrono::steady_clock::now();
+        auto shown = last;
+        uint64_t total = 0, before = 0;
+        for (const std::string& path : files) {
+            struct stat s {};
+            if (!stat(path.c_str(), &s)) total += uint64_t(s.st_size);
+        }
+        if (total) BuildNotice(0);
         for (const std::string& path : files) {
             const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
             if (fd < 0) continue;
@@ -1184,6 +1203,10 @@ public:
                 if (p[i] != 'D' || memcmp(p + i, "DCX\0", 4)) continue;
                 BuildContainer(st, p + i, size - i, 0);
                 const auto now = std::chrono::steady_clock::now();
+                if (total && now - shown > std::chrono::seconds(1)) {  // repeated: a recreated activity gets it too
+                    shown = now;
+                    BuildNotice(int(std::min<uint64_t>(99, (before + i) * 100 / total)));
+                }
                 if (now - last > std::chrono::seconds(10)) {
                     last = now;
                     LOGI(kTag, "build all textures: %.0f%% of %s, %llu textures, %llu levels converted, %llu already there",
@@ -1192,8 +1215,10 @@ public:
                 }
             }
             munmap(map, size);
+            before += size;
         }
         TexDiskCache::Get().Flush();
+        if (total) BuildNotice(100);
         const TexDiskCache::Stats ds = TexDiskCache::Get().GetStats();
         LOGI(kTag, "build all textures FINISHED: %llu containers, %llu textures, %llu levels converted, %llu already there, %llu dropped; cache %.0f MB",
              (unsigned long long)st.containers, (unsigned long long)st.textures, (unsigned long long)st.made,
@@ -5268,7 +5293,7 @@ private:
                             // Not in memory: converted in an earlier run? (the cache is opened on first use)
                             const dsr::RuntimeConfig& rc = dsr::GetRuntime().config;
                             TexDiskCache& disk = TexDiskCache::Get();
-                            disk.Open(rc.cache_dir, uint64_t(std::max(rc.tex_prewarm >= 3 ? 8192 : rc.tex_prewarm >= 2 ? 4096 : 0, rc.tex_cache_mb)) << 20);
+                            disk.Open(rc.cache_dir, TexCacheBytes(rc));
                             if (disk.Enabled()) {
                                 const auto d0 = std::chrono::steady_clock::now();
                                 job.tag = TexDiskCache::Tag(blocks, n);

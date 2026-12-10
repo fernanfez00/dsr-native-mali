@@ -672,7 +672,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             }
             else if (!strcmp(key, "bc_etc2")) cfg->bc_etc2 = v != 0;
             else if (!strcmp(key, "bc3_etc2")) cfg->bc3_etc2 = v != 0;
-            else if (!strcmp(key, "tex_cache_mb")) cfg->tex_cache_mb = std::clamp(v, 0, 4096);
+            else if (!strcmp(key, "tex_cache_mb")) cfg->tex_cache_mb = std::clamp(v, -1, 4096);
             else if (!strcmp(key, "tex_prewarm")) cfg->tex_prewarm = std::clamp(v, 0, 3);
             else if (!strcmp(key, "tex_prewarm_ms")) cfg->tex_prewarm_ms = std::clamp(v, 1, 16);
             else if (!strcmp(key, "tex_prewarm_mb")) cfg->tex_prewarm_mb = std::clamp(v, 64, 4096);
