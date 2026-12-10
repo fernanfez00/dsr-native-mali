@@ -307,6 +307,23 @@ std::string BlockedIn(int64_t from, int64_t to) {
     return out;
 }
 
+// Slow frames get a detailed report (CPU samples per thread, where threads were blocked, their scheduling: three
+// long lines) only for the slowest few of each 10 s; the rest are counted in one line at the 10 s report. In a
+// stuttering session the detailed reports were 60% of a 25 MB log, mostly repeating the same picture.
+constexpr int kDetailedSlowFramesPer10s = 5;
+int g_detail_left = kDetailedSlowFramesPer10s;
+int g_undetailed = 0;
+double g_undetailed_worst = 0, g_undetailed_total = 0;
+
+void ReportUndetailedSlowFrames() {
+    if (g_undetailed)
+        LOGI(kTag, "slow frames not detailed (last 10 s): %d (worst %.1f ms, average %.1f ms); the slowest %d are above",
+             g_undetailed, g_undetailed_worst, g_undetailed_total / g_undetailed, kDetailedSlowFramesPer10s);
+    g_undetailed = 0;
+    g_undetailed_worst = g_undetailed_total = 0;
+    g_detail_left = kDetailedSlowFramesPer10s;
+}
+
 void ReportSlowFrames() {
     std::vector<SlowFrame> todo;
     {
@@ -314,9 +331,24 @@ void ReportSlowFrames() {
         todo.swap(g_slow);
     }
     if (todo.empty()) return;
+    // The slowest first; frames past this 10 s's budget are only counted. A frame much slower than any detailed so
+    // far (a hitch of 250 ms or more) is always detailed.
+    std::sort(todo.begin(), todo.end(), [](const SlowFrame& a, const SlowFrame& b) { return a.ms > b.ms; });
+    std::vector<SlowFrame> detail;
+    for (SlowFrame& f : todo) {
+        if (g_detail_left > 0 || f.ms >= 250.0) {
+            if (g_detail_left > 0) g_detail_left--;
+            detail.push_back(std::move(f));
+        } else {
+            g_undetailed++;
+            g_undetailed_total += f.ms;
+            g_undetailed_worst = std::max(g_undetailed_worst, f.ms);
+        }
+    }
+    std::sort(detail.begin(), detail.end(), [](const SlowFrame& a, const SlowFrame& b) { return a.from < b.from; });
     const size_t end = g_write.load();
     const size_t begin = end > kMaxSamples ? end - kMaxSamples : 0;
-    for (const SlowFrame& f : todo) {
+    for (const SlowFrame& f : detail) {
         // Per thread: CPU samples in the window (each ~2 ms of its CPU time) and where in the game's code (or
         // ours) they were.
         const int n = g_nslots.load();
@@ -426,6 +458,7 @@ void StartReporter() {
             ReportSlowFrames();
             ReportChains();
             if (i % 10 == 0) {
+                ReportUndetailedSlowFrames();
                 Report();
                 if (auto hook = g_report_hook.load()) hook();
             }

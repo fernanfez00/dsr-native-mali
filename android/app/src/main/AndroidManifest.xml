@@ -45,6 +45,13 @@
             </intent-filter>
         </activity>
 
+        <!-- Settings > Issues > Share logs: the zip of recent logs, served read-only to the app it is shared with. -->
+        <provider
+            android:name=".LogShare$Provider"
+            android:authorities="com.dsrnative.app.logs"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <service
             android:name=".KeepAliveService"
             android:exported="false"
