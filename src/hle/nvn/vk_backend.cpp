@@ -1274,7 +1274,7 @@ public:
                 BcJob job{img.bc, img.bc_to, c.punch, blocks.data(), int(l.row_bytes / std::max(1, fi.bytes_per_block)),
                           int(l.rows), w, h, l.depth, out.data(), out.size(), 0, img.astc_block};
                 job.fast = c.fast && img.astc_block == 4;
-                if (DirectBc1(job)) continue;  // rewritten at upload: never cached
+                if (NotOnDisk(job)) continue;
                 job.key = HashStep(Fnv(blocks.data(), n), uint64_t(t.format) << 48 ^ uint64_t(w) << 24 ^ uint64_t(h) ^
                                                               uint64_t(l.depth) << 40 ^ uint64_t(img.bc_to) << 56 ^
                                                               uint64_t(img.astc_block) << 60) | 1;
@@ -4838,6 +4838,10 @@ private:
     // neither cached (memory or disk) nor deferred to the background with a quick preview. BC3 (Fast ASTC) is
     // cached: its blocks with varying alpha go through the encoder.
     static bool DirectBc1(const BcJob& j) { return j.fast && j.kind == BcKind::BC1; }
+    // The rewritten BC1 levels are kept on disk too (never in the memory cache): an area load rewrites over a
+    // thousand levels. Only from this size up: a small one is rewritten sooner than it is read.
+    static constexpr size_t kBc1DiskMin = 16u << 10;
+    static bool NotOnDisk(const BcJob& j) { return DirectBc1(j) && j.out_bytes < kBc1DiskMin; }
     // Converts rows [k.row0, k.row0 + k.rows) of one slice of job `j` (quick: the preview encode).
     static void ConvertTask(const BcJob& j, const BcTask& k, bool quick) {
         thread_local std::vector<uint8_t> rgba;
@@ -4939,7 +4943,9 @@ private:
         });
         for (const BcJob& j : bc_jobs_) {
             bc_converted_levels_++;
-            if (!quick) CacheEtc(j.key, j.out, j.out_bytes, j.tag);
+            if (quick) continue;
+            if (!DirectBc1(j)) CacheEtc(j.key, j.out, j.out_bytes, j.tag);
+            else if (j.tag) TexDiskCache::Get().Store(j.key, j.tag, j.out, j.out_bytes);
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         bc_convert_ms_ += ms;
@@ -5249,7 +5255,7 @@ private:
                               stream_ptr_ + off, out_bytes, 0, img.astc_block};
                     job.fast = img.bc_to == BcTo::Astc && img.astc_block == 4 && FastAstc(img.nvn_format);
                     bool cached = false;
-                    if (img.bc_to != BcTo::Decoded && !DirectBc1(job)) {
+                    if (img.bc_to != BcTo::Decoded && !NotOnDisk(job)) {
                         job.key = HashStep(Fnv(blocks, n), uint64_t(img.nvn_format) << 48 ^ uint64_t(w) << 24 ^
                                                                uint64_t(h) ^ uint64_t(l.depth) << 40 ^
                                                                uint64_t(img.bc_to) << 56 ^ uint64_t(img.astc_block) << 60) | 1;
