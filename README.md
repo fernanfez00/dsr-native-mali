@@ -39,27 +39,26 @@ The game is very playable with a stable **60FPS** on a Snapdragon 8 Gen 2 or equ
 ## Working features
 
 - [x] Working cutscenes and in-game rendering
-- [x] Full controller support + rumble
+- [x] Full controller support, rumble, and custom mapping
 - [x] Working lighting
 - [x] Fully working audio, including NPC voice lines and sound effects
-- [x] Stable 60FPS (on my test device at least)
+- [x] 60FPS+ patch
 - [x] Mailbox frame presentation for lower input latency
-- [x] On-screen touch controls
-- [x] Experimental different aspect ratio support without stretching game image
-- [x] User-selected game directory
+- [x] Customizable on-screen touch controls
+- [x] Proper aspect-ratio support
 - [x] Settings menu with various settings such as FPS cap, aspect ratio, frame presentation, etc.. 
 - [x] Custom driver support
 - [x] Render scale / Graphics options
 - [x] Several language options
 - [x] FSR 1 Support
-
+- [x] Mod support
+      
 ## Roadmap
 
-- [ ] Mod support
 - [ ] Further performance optimizations
-- [ ] Support for more phone gpus and chipsets, specifically Mali GPUs
+- [ ] Expanding support for more phone gpus and chipsets, specifically Mali GPUs
 - [ ] Better touch controls
-- [ ] Potential Dual-screen mod for AYN Thor / other dual-screen handhelds
+- [ ] Dual-screen mod for AYN Thor / other dual-screen handhelds
 
 
 
@@ -108,13 +107,6 @@ Inside your game folder must be the extracted **romfs** files, along with the fo
 Folder structure should look like this.
 
 
-
-## Known issues
-
-
-- [ ] Cutscenes can sometimes still appear glitched
-- [ ] Cutscenes may appear stretched or odd while playing on a different aspect ratio.
-- [ ] Loading screen may randomly stall
 
 
 ## Issues
