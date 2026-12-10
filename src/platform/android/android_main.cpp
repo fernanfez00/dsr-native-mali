@@ -24,6 +24,7 @@
 #include <dlfcn.h>
 #include <jni.h>
 #include <zlib.h>
+#include "platform/android/tpf_scan.h"
 
 #include <algorithm>
 #include <iterator>
@@ -672,6 +673,9 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "bc_etc2")) cfg->bc_etc2 = v != 0;
             else if (!strcmp(key, "bc3_etc2")) cfg->bc3_etc2 = v != 0;
             else if (!strcmp(key, "tex_cache_mb")) cfg->tex_cache_mb = std::clamp(v, 0, 4096);
+            else if (!strcmp(key, "tex_prewarm")) cfg->tex_prewarm = std::clamp(v, 0, 2);
+            else if (!strcmp(key, "tex_prewarm_ms")) cfg->tex_prewarm_ms = std::clamp(v, 1, 16);
+            else if (!strcmp(key, "tex_prewarm_mb")) cfg->tex_prewarm_mb = std::clamp(v, 64, 4096);
             else if (!strcmp(key, "bc_astc")) cfg->bc_astc = v != 0;
             else if (!strcmp(key, "bc1_astc")) cfg->bc1_astc = v != 0;
             else if (!strcmp(key, "astc_block")) cfg->astc_block = v == 6 || v == 8 ? v : 4;
@@ -1455,6 +1459,15 @@ bool ApplyLiveSetting(const std::string& key, const std::string& value) {
             c.exposure = e;
             now = true;
         }
+    } else if (key == "tex_prewarm") {
+        c.tex_prewarm = std::clamp(atoi(value.c_str()), 0, 2);
+        now = true;
+    } else if (key == "tex_prewarm_ms") {
+        c.tex_prewarm_ms = std::clamp(atoi(value.c_str()), 1, 16);
+        now = true;
+    } else if (key == "tex_prewarm_mb") {
+        c.tex_prewarm_mb = std::clamp(atoi(value.c_str()), 64, 4096);
+        now = true;
     } else if (key == "skip_prepass") {  // the performance settings below are read where they are used: live control (ctl.txt) changes them too
         c.skip_prepass = std::clamp(atoi(value.c_str()), 0, 2);
         now = true;
@@ -1548,8 +1561,14 @@ void CtlLine(std::string line) {
         CtlSettings();
         return;
     }
+    if (cmd == "tpfscan") {  // reads the game's archives once and writes tpfscan.txt (the report a texture cache builder is written from)
+        const std::string base = g_settings_file.substr(0, g_settings_file.rfind('/'));
+        const bool started = dsr::StartTpfScan(dsr::GetRuntime().config.game_dir, base + "/tpfscan.txt");
+        LOGI(kTag, "ctl: %s", started ? "archive scan started: the report is tpfscan.txt in the app folder (a few minutes; progress in this log)" : "an archive scan is already running");
+        return;
+    }
     if (cmd == "help") {
-        LOGI(kTag, "ctl: commands: set <key> <value> | save <key> <value> | <key> = <value> | stats | settings | help");
+        LOGI(kTag, "ctl: commands: set <key> <value> | save <key> <value> | <key> = <value> | stats | settings | tpfscan | help");
         return;
     }
     bool save = cmd == "save";

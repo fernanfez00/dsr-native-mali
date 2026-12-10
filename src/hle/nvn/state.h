@@ -22,6 +22,8 @@ VertexStreamObj GetVertexStream(const void* obj);
 // Registered in texture / sampler pools by ID (NVN texture handles carry both IDs).
 TexRef TextureById(int id);
 TexRef ImageById(int id);  // storage images (nvnTexturePoolRegisterImage)
+// Every texture registered in a texture pool (a snapshot: the texture prewarm walks it; the game keeps registering while it does)
+std::vector<TexRef> RegisteredTextures();
 // Sampler ids are per sampler pool: `pool` is the NVNsamplerPool the command buffer has bound (null: none bound;
 // the sampler last registered under the id in any pool).
 SamplerObj SamplerById(int id, const void* pool = nullptr);

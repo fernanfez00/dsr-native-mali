@@ -88,6 +88,7 @@ if(ANDROID)
     target_include_directories(dsrcore PRIVATE third_party/libadrenotools/include)
     add_library(dsr SHARED
         src/platform/android/android_main.cpp
+        src/platform/android/tpf_scan.cpp
         ${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c)
     target_include_directories(dsr PRIVATE ${ANDROID_NDK}/sources/android/native_app_glue)
     target_link_libraries(dsr PRIVATE dsrcore adrenotools android log aaudio mediandk z)

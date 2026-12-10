@@ -216,7 +216,7 @@ public final class SettingsMenu {
         activity.runOnUiThread(() -> {
             if (sOpen != null || TouchControls.sEditing) return;
             try {
-                new SettingsMenu(activity).open(TAB_SETTINGS);
+                new SettingsMenu(activity).open(0);
             } catch (Exception e) {
                 android.util.Log.w("DSRNative", "settings menu: could not open", e);
                 sOpen = null;
@@ -372,10 +372,9 @@ public final class SettingsMenu {
     private Dialog mDialog;
     private LinearLayout mBody;
     private ScrollView mScroll;
-    private static final String[] TAB_KEYS = {"tab_settings", "tab_driver", "tab_graphics", "tab_touch", "tab_cheats",
+    private static final String[] TAB_KEYS = {"tab_driver", "tab_settings", "tab_graphics", "tab_touch", "tab_cheats",
             "tab_mods", "tab_language"};
-    private static final int TAB_SETTINGS = 0, TAB_DRIVER = 1, TAB_GRAPHICS = 2, TAB_TOUCH = 3, TAB_CHEATS = 4,
-            TAB_MODS = 5, TAB_LANGUAGE = 6;
+    private static final int TAB_GRAPHICS = 2, TAB_TOUCH = 3, TAB_CHEATS = 4, TAB_MODS = 5, TAB_LANGUAGE = 6;
     private final TextView[] mTabs = new TextView[TAB_KEYS.length];
     private TextView mHint, mClose, mQuit, mScaleLabel;
     private int mTab = 0;
@@ -518,8 +517,8 @@ public final class SettingsMenu {
         mScaleLabel = null;
         mValues = readSettings();
         switch (tab) {
-            case TAB_SETTINGS: buildSettingsTab(); break;
-            case TAB_DRIVER: buildDriverTab(); break;
+            case 0: buildDriverTab(); break;
+            case 1: buildSettingsTab(); break;
             case TAB_GRAPHICS: buildGraphicsTab(); break;
             case TAB_TOUCH: buildTouchTab(); break;
             case TAB_CHEATS: buildCheatsTab(); break;
@@ -609,6 +608,8 @@ public final class SettingsMenu {
         choice("tex_cache_mb", Strings.t("texc_t"), Strings.t("texc_n") + " " + Strings.t("changes_next"),
                 new String[] {"512", "1024", "256", "0"},
                 new String[] {"512 MB", "1024 MB", "256 MB", Strings.t("off")}, "512");
+        choice("tex_prewarm", Strings.t("tprew_t"), Strings.t("tprew_n"),
+                new String[] {"0", "1", "2"}, new String[] {Strings.t("off"), Strings.t("on"), Strings.t("tprew_build")}, "0");
         choice("mailbox_pacing", Strings.t("pacing_t"), Strings.t("pacing_n") + " " + Strings.t("changes_next"),
                 new String[] {"1", "0"}, new String[] {Strings.t("pacing_synced"), Strings.t("pacing_classic")}, "1");
         choice("split_submit", Strings.t("split_t"), Strings.t("split_n") + " " + Strings.t("changes_next"),
@@ -766,33 +767,13 @@ public final class SettingsMenu {
             popup(Strings.t("driver_failed_t"), Strings.t("driver_failed", name, e.getMessage()));
             return;
         }
-        if (mTab == TAB_DRIVER) showTab(TAB_DRIVER);
+        if (mTab == 0) showTab(0);
         popup(Strings.t("driver_added_t"), Strings.t("driver_added", name));
     }
 
     // ---- Settings tab -------------------------------------------------------------------------------------------
 
     private void buildSettingsTab() {
-        // Issues: one button that zips this session's logs and the three runs before it, then Android's share sheet.
-        section(Strings.t("sec_issues"));
-        note(Strings.t("share_logs_n"));
-        final TextView share = chip(Strings.t("share_logs"), false);
-        share.setGravity(Gravity.CENTER);
-        share.setOnClickListener(v -> {
-            share.setEnabled(false);
-            share.setText(Strings.t("share_working"));
-            String logs = new java.io.File(new java.io.File(sSettingsPath).getParentFile(), "logs").getPath();
-            LogShare.share(mA, logs, (ok, message) -> {
-                share.setEnabled(true);
-                share.setText(Strings.t("share_logs"));
-                if (!ok) popup(Strings.t("share_logs"), message);
-            });
-        });
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp.topMargin = dp(8);
-        mBody.addView(share, slp);
-
         section(Strings.t("sec_game"));
         toggle("skip_intro", Strings.t("skip_t"), Strings.t("skip_n"), "1", "0", "0");
         toggle("keep_alive", Strings.t("keep_t"), Strings.t("keep_n"), "1", "0", "1");
@@ -837,7 +818,8 @@ public final class SettingsMenu {
                     android.util.Log.w("DSRNative", "settings menu: native code not ready", e);
                     return;
                 }
-                mDialog.dismiss();  // the restart happens as the game runs again: no notice needed
+                toast(Strings.t("restart_r_done"));
+                mDialog.dismiss();
             });
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2407,7 +2389,7 @@ public final class SettingsMenu {
             cantSave();
             return;
         }
-        if (mTab == TAB_SETTINGS) showTab(TAB_SETTINGS);
+        if (mTab == 1) showTab(1);
         popup(Strings.t("sec_folder"), Strings.t("folder_set", root, sDefaultGameDir));
     }
 

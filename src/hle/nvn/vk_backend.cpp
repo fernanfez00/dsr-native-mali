@@ -1036,6 +1036,59 @@ public:
              y.copy_ms - x.copy_ms, (y.copy_bytes - x.copy_bytes) / 1048576.0);
     }
 
+    // Texture prewarm (tex_prewarm): at the start of a command list, with no render pass open, the registered block-compressed textures that have no
+    // image yet get it, filled and converted (the work of a first visit to an area, which otherwise lands in the middle of a frame at the texture's first
+    // draw), a few per list within tex_prewarm_ms. Only block-compressed textures: those are where the conversion time goes, and a render target is never
+    // one (its contents come from the GPU: uploading the memory under it would be wrong). Each texture is made once (a parked image is not made again),
+    // and no more than tex_prewarm_mb of converted data (estimated) per run: textures nobody draws would be converted for nothing.
+    std::vector<TexRef> prewarm_list_;
+    size_t prewarm_pos_ = 0;
+    uint64_t prewarm_next_scan_ = 0;  // list_counter_ from which the registry is read again
+    std::unordered_set<uint64_t> prewarm_seen_;
+    uint64_t prewarm_made_ = 0, prewarm_looked_ = 0, prewarm_total_bytes_ = 0, prewarm_win_bytes_ = 0;
+    double prewarm_ms_ = 0;
+    void PrewarmTextures() {
+        const dsr::RuntimeConfig& rc = dsr::GetRuntime().config;
+        if (!rc.tex_prewarm || rendering_ || capture_active_) return;
+        const bool build = rc.tex_prewarm >= 2;  // build the cache: a pass through the game to fill the texture disk cache
+        const uint64_t cap = uint64_t(std::max(build ? 2048 : 0, rc.tex_prewarm_mb)) << 20;
+        if (prewarm_total_bytes_ >= cap) return;
+        if (prewarm_pos_ >= prewarm_list_.size()) {
+            if (list_counter_ < prewarm_next_scan_) return;
+            prewarm_list_ = RegisteredTextures();
+            prewarm_pos_ = 0;
+            prewarm_next_scan_ = list_counter_ + (build ? 5 : 20);  // the registry is read again in a few lists: the game keeps registering
+            if (prewarm_seen_.size() > 200000) prewarm_seen_.clear();
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const double budget_ms = double(std::clamp(build ? std::max(rc.tex_prewarm_ms, 8) : rc.tex_prewarm_ms, 1, 16));
+        const int max_look = build ? 4096 : 512;
+        int looked = 0;
+        while (prewarm_pos_ < prewarm_list_.size() && looked < max_look) {
+            const TexRef t = prewarm_list_[prewarm_pos_++];
+            looked++;
+            if (!t.valid || t.tex.width <= 0 || t.tex.height <= 0 || BcKindOf(t.tex.format) == BcKind::None) continue;
+            const uint64_t id = Fnv(&t.addr, sizeof t.addr) ^ (uint64_t(t.tex.format) << 48) ^ (uint64_t(t.tex.width) << 24) ^ uint64_t(t.tex.height);
+            if (!prewarm_seen_.insert(id).second) continue;  // made (or found made) before
+            if (!GuestRangeValid(t.addr, 16)) continue;
+            Image* have = FindImage(t);
+            if (have && (have->written || have->uploaded)) continue;
+            Image* img = GetImage(t, true);
+            if (img && img->uploaded) {
+                prewarm_made_++;
+                // About what its converted levels take: a byte a texel (ASTC, ETC2 RGBA), a half (ETC2 RGB), four decoded; a third more for the levels
+                const double per = img->bc_to == BcTo::Decoded ? 4.0 : img->bc_to == BcTo::Etc2 ? 0.5 : 1.0;
+                const uint64_t bytes = uint64_t(double(img->width) * double(img->height) * double(std::max(1, img->depth)) * per * (img->levels > 1 ? 4.0 / 3.0 : 1.0));
+                prewarm_total_bytes_ += bytes;
+                prewarm_win_bytes_ += bytes;
+            }
+            if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() >= budget_ms) break;
+            if (prewarm_total_bytes_ >= cap) break;
+        }
+        prewarm_looked_ += uint64_t(looked);
+        prewarm_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+
     void Execute(const CmdList& cmds) override {
         std::lock_guard<std::mutex> lk(m_);
         if (Lost()) return;  // RecoveringBackend restarts the renderer before the next list
@@ -1050,6 +1103,7 @@ public:
         // inherit its pool.
         st_.sampler_pool = 0;
         ApplyBgConversions();
+        PrewarmTextures();
         MaybeArmCapture();
         ApplyDirtyMarks();
         CheckWatchedTextures();
@@ -4998,7 +5052,7 @@ private:
                             // Not in memory: converted in an earlier run? (the cache is opened on first use)
                             const dsr::RuntimeConfig& rc = dsr::GetRuntime().config;
                             TexDiskCache& disk = TexDiskCache::Get();
-                            disk.Open(rc.cache_dir, uint64_t(std::max(0, rc.tex_cache_mb)) << 20);
+                            disk.Open(rc.cache_dir, uint64_t(std::max(rc.tex_prewarm >= 2 ? 4096 : 0, rc.tex_cache_mb)) << 20);
                             if (disk.Enabled()) {
                                 const auto d0 = std::chrono::steady_clock::now();
                                 job.tag = TexDiskCache::Tag(blocks, n);
@@ -10082,6 +10136,13 @@ private:
             }
             bc_converted_levels_ = bc_cache_hits_ = bc_disk_hits_ = 0;
             bc_convert_ms_ = bc_disk_ms_ = 0;
+        }
+        if (dsr::GetRuntime().config.tex_prewarm || prewarm_made_) {
+            LOGI(kTag, "texture prewarm: %llu textures made ahead (about %.0f MB converted; %.0f of %d MB allowed so far this run), %.1f ms on the render thread, %llu registry entries looked at",
+                 (unsigned long long)prewarm_made_, prewarm_win_bytes_ / 1048576.0, prewarm_total_bytes_ / 1048576.0,
+                 dsr::GetRuntime().config.tex_prewarm_mb, prewarm_ms_, (unsigned long long)prewarm_looked_);
+            prewarm_made_ = prewarm_looked_ = prewarm_win_bytes_ = 0;
+            prewarm_ms_ = 0;
         }
         {
             long rss_kb = 0;

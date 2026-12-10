@@ -131,6 +131,17 @@ struct RuntimeConfig {
     // cache of those conversions, ETC2 and ASTC (cache folder, tex_cache.dat/.idx): the next run reads converted
     // textures back instead of encoding them again. 0 = off. Once full, new levels are not stored.
     int tex_cache_mb = 512;
+    // tex_prewarm (settings menu "Prewarm textures"; live: ctl "set tex_prewarm 1"; from peanuts-native's prewarm): the game's registered block-compressed
+    // textures get their image made, filled and converted at the start of a command list (no render pass open), a few per list, before a draw first needs
+    // them: the conversion of a first visit to an area no longer lands in the middle of a frame at the texture's first draw. With the texture disk cache
+    // (tex_cache_mb) a texture seen in an earlier run costs a read. tex_prewarm_ms: time per command list on the render thread; tex_prewarm_mb: the most
+    // converted texture data (an estimate) made ahead in a run (textures nobody draws would otherwise be converted for nothing). 0 = off, 1 = on,
+    // 2 = build the cache: for one pass through the game that fills the texture disk cache: no more than 2048 MB or tex_prewarm_mb (the larger) of
+    // textures made ahead, at least 8 ms per list, the registry read every 5 lists, and the disk cache at least 4096 MB (at the next start). The memory
+    // of the images made ahead is the cost: if the game is closed by the system, lower tex_prewarm_mb or use 1.
+    int tex_prewarm = 0;
+    int tex_prewarm_ms = 3;
+    int tex_prewarm_mb = 1024;
     // bc_astc (experimental; encoder from pull request #47 by fernanfez00): on GPUs with ASTC (Mali) BC1 / BC3 textures
     // are re-encoded as ASTC and BC5 normal maps as ASTC luminance + alpha, instead of ETC2 / decoded RGBA8.
     // astc_block: 4, 6 or 8 (world textures; the HUD, text and small textures stay 4x4).

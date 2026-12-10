@@ -347,6 +347,14 @@ TexRef TextureById(int id) {
     auto it = g_texture_ids.find(id);
     return it == g_texture_ids.end() ? TexRef{} : it->second;
 }
+std::vector<TexRef> RegisteredTextures() {
+    std::lock_guard<std::mutex> lk(g_pool_mutex);
+    std::vector<TexRef> out;
+    out.reserve(g_texture_ids.size());
+    for (const auto& kv : g_texture_ids)
+        if (kv.second.valid) out.push_back(kv.second);
+    return out;
+}
 TexRef ImageById(int id) {
     std::lock_guard<std::mutex> lk(g_pool_mutex);
     auto it = g_image_ids.find(id);

@@ -4,6 +4,7 @@
 #   tools/dsrctl.sh save skip_prepass 0    the same, and kept in settings.txt
 #   tools/dsrctl.sh stats                  frame times of the last 512 frames, the live settings, and the renderer's report now
 #   tools/dsrctl.sh settings | help
+#   tools/dsrctl.sh tpfscan                reads the game archives once (a few minutes): tpfscan.txt in the app folder
 # DSR_DIR: the app folder on the phone (default /sdcard/Download/DSRNative)
 DIR=${DSR_DIR:-/sdcard/Download/DSRNative}
 [ $# -ge 1 ] || { echo "usage: $0 set <key> <value> | save <key> <value> | stats | settings | help"; exit 1; }
