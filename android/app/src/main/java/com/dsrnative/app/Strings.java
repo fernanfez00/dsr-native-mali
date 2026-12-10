@@ -1445,6 +1445,8 @@ final class Strings {
                 "Preparar texturas", "Подготовка текстур", "テクスチャを事前準備", "텍스처 미리 준비", "预先准备纹理", "預先準備紋理");
         put("tprew_build", "Build the cache", "Construire le cache", "Cache aufbauen", "Crea la cache", "Construir caché",
                 "Construir o cache", "Построить кэш", "キャッシュを構築", "캐시 구축", "构建缓存", "建構快取");
+        put("tprew_all", "All at once", "Tout d'un coup", "Alles auf einmal", "Tutto insieme", "Todo de una vez",
+                "Tudo de uma vez", "Всё сразу", "すべて一括", "한 번에 전부", "一次全部", "一次全部");
         put("tprew_n",
                 "Converts the game's compressed textures a few at a time before they are first drawn, so the stalls of a first visit to an area are fewer. Uses more memory. \"Build the cache\" fills the texture cache in one pass through the game (4 GB of disk, more memory).",
                 "Convertit les textures compressées du jeu quelques-unes à la fois avant leur premier affichage: moins de saccades à la première visite d'une zone. Utilise plus de mémoire. « Construire le cache » remplit le cache de textures en un parcours du jeu (4 Go de disque, plus de mémoire).",

@@ -609,7 +609,7 @@ public final class SettingsMenu {
                 new String[] {"512", "1024", "256", "0"},
                 new String[] {"512 MB", "1024 MB", "256 MB", Strings.t("off")}, "512");
         choice("tex_prewarm", Strings.t("tprew_t"), Strings.t("tprew_n"),
-                new String[] {"0", "1", "2"}, new String[] {Strings.t("off"), Strings.t("on"), Strings.t("tprew_build")}, "0");
+                new String[] {"0", "1", "2", "3"}, new String[] {Strings.t("off"), Strings.t("on"), Strings.t("tprew_build"), Strings.t("tprew_all")}, "0");
         choice("mailbox_pacing", Strings.t("pacing_t"), Strings.t("pacing_n") + " " + Strings.t("changes_next"),
                 new String[] {"1", "0"}, new String[] {Strings.t("pacing_synced"), Strings.t("pacing_classic")}, "1");
         choice("split_submit", Strings.t("split_t"), Strings.t("split_n") + " " + Strings.t("changes_next"),

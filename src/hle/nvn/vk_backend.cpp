@@ -42,6 +42,11 @@
 #include <vector>
 
 #include <sys/resource.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <zlib.h>
 #include <dlfcn.h>
 #include <unistd.h>
 #include <utility>
@@ -1050,6 +1055,10 @@ public:
     void PrewarmTextures() {
         const dsr::RuntimeConfig& rc = dsr::GetRuntime().config;
         if (!rc.tex_prewarm || rendering_ || capture_active_) return;
+        if (rc.tex_prewarm >= 3) {  // every texture in the game's archives, on a thread of its own
+            if (list_counter_ > 300) StartBuildAll();  // after the first frames: device checks are done
+            return;
+        }
         const bool build = rc.tex_prewarm >= 2;  // build the cache: a pass through the game to fill the texture disk cache
         const uint64_t cap = uint64_t(std::max(build ? 2048 : 0, rc.tex_prewarm_mb)) << 20;
         if (prewarm_total_bytes_ >= cap) return;
@@ -1087,6 +1096,207 @@ public:
         }
         prewarm_looked_ += uint64_t(looked);
         prewarm_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+    // ---- tex_prewarm 3: convert every texture in dvdbnd*.bdt into the texture disk cache ------------------------
+    // The cache key depends only on the deswizzled blocks, format, size and target, so a level converted from the
+    // archive is the one Upload() looks for later. Every DCX container is inflated and searched for the NVN texture
+    // files ("DFvN") inside it, whether in a TPF or in a bundle. Levels already stored are skipped (resumable).
+    struct BuildChoice {
+        BcTo to = BcTo::Decoded;
+        int blk = 4, world_blk = 4;
+        bool fast = false, punch = false;
+    };
+    struct BuildState {
+        std::map<int, BuildChoice> formats;
+        bool mip_skip = false;
+        int threads = 1;
+        uint64_t containers = 0, textures = 0, made = 0, present = 0;
+    };
+    void StartBuildAll() {
+        static std::atomic<bool> started{false};
+        if (started.exchange(true)) return;
+        const dsr::RuntimeConfig& rc = dsr::GetRuntime().config;
+        auto st = std::make_shared<BuildState>();
+        for (int f = 0; f < 256; f++) {
+            if (BcKindOf(f) == BcKind::None) continue;
+            VkFormatFeatureFlags feats = 0;
+            const VkFormat vf = PickFormat(f, &feats);
+            BuildChoice c;
+            for (BcTo to : {BcTo::Astc, BcTo::AstcLa, BcTo::Etc2, BcTo::Etc2Rgba8, BcTo::Decoded})
+                if (vf != VK_FORMAT_UNDEFINED && vf == ConvertedFormat(f, to) &&
+                    (to == BcTo::Decoded || vf != BcDecodedFormat(f))) {
+                    c.to = to;
+                    break;
+                }
+            if (c.to == BcTo::Decoded) continue;  // the GPU takes it, or it is only decoded: nothing is cached
+            c.punch = EtcHasPunchThrough(f);
+            if (c.to == BcTo::Astc || c.to == BcTo::AstcLa) {
+                c.fast = c.to == BcTo::Astc && FastAstc(f);
+                c.world_blk = c.fast ? 4 : AstcBlock();
+                if (c.world_blk > 4) {
+                    VkFormatProperties p;
+                    vkGetPhysicalDeviceFormatProperties(phys_, ConvertedFormat(f, c.to, 4), &p);
+                    c.blk = (p.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) ? 4 : c.world_blk;
+                }
+            }
+            st->formats[f] = c;
+        }
+        if (st->formats.empty()) {
+            LOGI(kTag, "build all textures: nothing to convert on this GPU");
+            return;
+        }
+        st->mip_skip = mip_skip_;
+        st->threads = std::clamp(dsr::platform::UsableCpus() - 2, 1, 6);
+        TexDiskCache::Get().Open(rc.cache_dir, 8192ull << 20);
+        if (!TexDiskCache::Get().Enabled()) {
+            LOGW(kTag, "build all textures: the texture disk cache is off");
+            return;
+        }
+        std::thread([st, dir = std::string(rc.game_dir)] { BuildAll(*st, dir); }).detach();
+    }
+    static void BuildAll(BuildState& st, const std::string& dir) {
+        std::vector<std::string> files;
+        if (DIR* d = opendir(dir.c_str())) {
+            while (dirent* e = readdir(d)) {
+                const std::string n = e->d_name;
+                if (n.size() > 10 && n.compare(0, 6, "dvdbnd") == 0 && n.compare(n.size() - 4, 4, ".bdt") == 0)
+                    files.push_back(dir + "/" + n);
+            }
+            closedir(d);
+        }
+        LOGI(kTag, "build all textures: %zu archives, %d threads", files.size(), st.threads);
+        auto last = std::chrono::steady_clock::now();
+        for (const std::string& path : files) {
+            const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            struct stat sb {};
+            fstat(fd, &sb);
+            const size_t size = size_t(sb.st_size);
+            void* map = size ? mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+            close(fd);
+            if (map == MAP_FAILED) {
+                LOGW(kTag, "build all textures: cannot map %s", path.c_str());
+                continue;
+            }
+            const uint8_t* p = static_cast<const uint8_t*>(map);
+            for (size_t i = 0; i + 0x4C < size; i++) {
+                if (p[i] != 'D' || memcmp(p + i, "DCX\0", 4)) continue;
+                BuildContainer(st, p + i, size - i, 0);
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last > std::chrono::seconds(10)) {
+                    last = now;
+                    LOGI(kTag, "build all textures: %.0f%% of %s, %llu textures, %llu levels converted, %llu already there",
+                         100.0 * double(i) / double(size), path.c_str() + dir.size() + 1,
+                         (unsigned long long)st.textures, (unsigned long long)st.made, (unsigned long long)st.present);
+                }
+            }
+            munmap(map, size);
+        }
+        TexDiskCache::Get().Flush();
+        const TexDiskCache::Stats ds = TexDiskCache::Get().GetStats();
+        LOGI(kTag, "build all textures FINISHED: %llu containers, %llu textures, %llu levels converted, %llu already there, %llu dropped; cache %.0f MB",
+             (unsigned long long)st.containers, (unsigned long long)st.textures, (unsigned long long)st.made,
+             (unsigned long long)st.present, (unsigned long long)ds.dropped, ds.data_bytes / 1048576.0);
+    }
+    static uint32_t Rd32(const uint8_t* p) {
+        uint32_t v;
+        memcpy(&v, p, 4);
+        return v;
+    }
+    // A DCX container ("DFLT": zlib): inflated, then searched for textures and for containers inside it
+    static void BuildContainer(BuildState& st, const uint8_t* p, size_t avail, int nest) {
+        if (avail < 0x4C || memcmp(p + 0x18, "DCS", 3) || memcmp(p + 0x24, "DCP", 3) || memcmp(p + 0x28, "DFLT", 4)) return;
+        const size_t usize = __builtin_bswap32(Rd32(p + 0x1C)), csize = __builtin_bswap32(Rd32(p + 0x20));
+        size_t off = 0x4C;
+        if (!memcmp(p + 0x44, "DCA", 3)) off = 0x44 + __builtin_bswap32(Rd32(p + 0x48));
+        if (!usize || usize > (256u << 20) || off + csize > avail) return;
+        std::vector<uint8_t> out(usize);
+        uLongf got = uLongf(usize);
+        if (uncompress(out.data(), &got, p + off, uLong(csize)) != Z_OK) return;
+        st.containers++;
+        for (size_t i = 0; i + 0x10 < got; i++) {
+            if (out[i] == 'D' && !memcmp(&out[i], "DFvN", 4)) BuildTexture(st, &out[i], got - i);
+            else if (out[i] == 'D' && nest < 2 && !memcmp(&out[i], "DCX\0", 4)) BuildContainer(st, &out[i], got - i, nest + 1);
+        }
+    }
+    // One NVN texture file: blocks ("HBvN") of type 2 (description) and 3 (the block-linear data)
+    static void BuildTexture(BuildState& st, const uint8_t* f, size_t avail) {
+        const uint8_t* info = nullptr;
+        const uint8_t* data = nullptr;
+        size_t data_size = 0, at = Rd32(f + 4);
+        while (at + 0x24 <= avail && !memcmp(f + at, "HBvN", 4) && !data) {
+            const size_t size = Rd32(f + at + 8), off = Rd32(f + at + 16);
+            const uint32_t type = Rd32(f + at + 24);
+            if (!off || size > avail || off > avail || at + off + size > avail) return;
+            if (type == 2 && size >= 0x78) info = f + at + off;
+            if (type == 3) {
+                data = f + at + off;
+                data_size = size;
+            }
+            at += off + size;
+        }
+        if (!info || !data) return;
+        TextureState t;
+        t.width = int(Rd32(info + 12));
+        t.height = int(Rd32(info + 16));
+        t.depth = int(Rd32(info + 20));
+        t.target = int(Rd32(info + 24));
+        t.format = int(Rd32(info + 28));
+        t.levels = int(Rd32(info + 32));
+        const auto it = st.formats.find(t.format);
+        if (it == st.formats.end() || t.width <= 0 || t.height <= 0 || t.width > 16384 || t.height > 16384 ||
+            t.depth <= 0 || t.depth > 2048 || t.levels <= 0 || t.levels > 16)
+            return;
+        const TextureLayout layout = ComputeLayout(t);
+        // the last layer needs no padding after it
+        if (size_t(layout.layers - 1) * layout.layer_stride + layout.levels.back().offset + layout.levels.back().size > data_size) return;
+        st.textures++;
+        const BuildChoice& c = it->second;
+        const bool flat = t.target != kTarget3D && t.target != kTarget1D && t.target != kTarget1DArray;
+        Image img;
+        img.bc = BcKindOf(t.format);
+        img.bc_to = c.to;
+        int levels = int(layout.levels.size());
+        const bool world = levels >= 4 && std::min(t.width, t.height) >= 128 && flat;
+        img.astc_block = c.to == BcTo::Astc || c.to == BcTo::AstcLa ? (world ? c.world_blk : c.blk) : 0;
+        const int skip = st.mip_skip && flat && levels >= 2 && t.width >= 512 && t.height >= 512 ? 1 : 0;
+        const FormatInfo fi = GetFormatInfo(t.format);
+        std::vector<uint8_t> blocks, out;
+        for (int layer = 0; layer < layout.layers; layer++)
+            for (int lv = skip; lv < levels; lv++) {
+                const LevelLayout& l = layout.levels[size_t(lv)];
+                const size_t n = size_t(l.row_bytes) * l.rows * l.depth;
+                blocks.resize(n);
+                DeswizzleLevel(blocks.data(), data + size_t(layer) * layout.layer_stride + l.offset, l);
+                const int w = std::max(1, l.width), h = std::max(1, l.height);
+                out.resize(ConvertedLevelBytes(img, w, h, l.depth));
+                BcJob job{img.bc, img.bc_to, c.punch, blocks.data(), int(l.row_bytes / std::max(1, fi.bytes_per_block)),
+                          int(l.rows), w, h, l.depth, out.data(), out.size(), 0, img.astc_block};
+                job.fast = c.fast && img.astc_block == 4;
+                if (DirectBc1(job)) continue;  // rewritten at upload: never cached
+                job.key = HashStep(Fnv(blocks.data(), n), uint64_t(t.format) << 48 ^ uint64_t(w) << 24 ^ uint64_t(h) ^
+                                                              uint64_t(l.depth) << 40 ^ uint64_t(img.bc_to) << 56 ^
+                                                              uint64_t(img.astc_block) << 60) | 1;
+                job.tag = TexDiskCache::Tag(blocks.data(), n);
+                if (TexDiskCache::Get().Lookup(job.key, job.tag, out.data(), out.size())) {
+                    st.present++;
+                    continue;
+                }
+                std::vector<BcTask> tasks;
+                MakeTasks({job}, &tasks);
+                std::atomic<size_t> next{0};
+                auto work = [&] {
+                    for (size_t i; (i = next.fetch_add(1)) < tasks.size();) ConvertTask(job, tasks[i], false);
+                };
+                std::vector<std::thread> helpers;  // not the render thread's WorkPool: the game keeps drawing
+                for (int i = 1; i < st.threads && size_t(i) < tasks.size(); i++) helpers.emplace_back(work);
+                work();
+                for (std::thread& h2 : helpers) h2.join();
+                TexDiskCache::Get().Store(job.key, job.tag, out.data(), out.size());
+                st.made++;
+                if ((st.made & 15) == 0 || out.size() > (1u << 20)) TexDiskCache::Get().Flush();  // the write queue is bounded
+            }
     }
 
     void Execute(const CmdList& cmds) override {
@@ -5052,7 +5262,7 @@ private:
                             // Not in memory: converted in an earlier run? (the cache is opened on first use)
                             const dsr::RuntimeConfig& rc = dsr::GetRuntime().config;
                             TexDiskCache& disk = TexDiskCache::Get();
-                            disk.Open(rc.cache_dir, uint64_t(std::max(rc.tex_prewarm >= 2 ? 4096 : 0, rc.tex_cache_mb)) << 20);
+                            disk.Open(rc.cache_dir, uint64_t(std::max(rc.tex_prewarm >= 3 ? 8192 : rc.tex_prewarm >= 2 ? 4096 : 0, rc.tex_cache_mb)) << 20);
                             if (disk.Enabled()) {
                                 const auto d0 = std::chrono::steady_clock::now();
                                 job.tag = TexDiskCache::Tag(blocks, n);
