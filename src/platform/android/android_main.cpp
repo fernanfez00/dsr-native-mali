@@ -1563,7 +1563,12 @@ void CtlLine(std::string line) {
     }
     if (cmd == "tpfscan") {  // reads the game's archives once and writes tpfscan.txt (the report a texture cache builder is written from)
         const std::string base = g_settings_file.substr(0, g_settings_file.rfind('/'));
-        const bool started = dsr::StartTpfScan(dsr::GetRuntime().config.game_dir, base + "/tpfscan.txt");
+        const bool started = dsr::StartTpfScan(
+            [] {  // the game folder, once the app knows it (this command can come before that)
+                const std::string a = dsr::GetRuntime().config.game_dir;
+                return !a.empty() ? a : g_custom_game_dir;
+            },
+            base + "/tpfscan.txt");
         LOGI(kTag, "ctl: %s", started ? "archive scan started: the report is tpfscan.txt in the app folder (a few minutes; progress in this log)" : "an archive scan is already running");
         return;
     }

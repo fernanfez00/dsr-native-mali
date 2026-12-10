@@ -209,9 +209,29 @@ std::atomic<bool> g_stop{false};
 
 }  // namespace
 
-bool StartTpfScan(const std::string& game_dir, const std::string& out_path) {
+bool HasArchives(const std::string& dir) {
+    if (dir.empty()) return false;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return false;
+    bool has = false;
+    while (dirent* e = readdir(d)) {
+        const std::string n = e->d_name;
+        if (n.size() > 10 && n.compare(0, 6, "dvdbnd") == 0 && n.compare(n.size() - 4, 4, ".bdt") == 0) has = true;
+    }
+    closedir(d);
+    return has;
+}
+
+bool StartTpfScan(std::function<std::string()> game_dir_fn, const std::string& out_path) {
     if (g_running.exchange(true)) return false;
-    std::thread([game_dir, out_path] {
+    std::thread([game_dir_fn, out_path] {
+        std::string game_dir;
+        for (int i = 0; i < 600; i++) {
+            game_dir = game_dir_fn();
+            if (HasArchives(game_dir)) break;
+            if (i == 0) LOGI(kTag, "texture archive scan: waiting for the game folder (dvdbnd*.bdt)");
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
         const auto t0 = std::chrono::steady_clock::now();
         Report rep;
         uint64_t scanned = 0;
